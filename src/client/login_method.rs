@@ -103,7 +103,7 @@ mod tests {
                 .lc
                 .read()
                 .unwrap()
-                .create_login_msg(String::new(), String::new(), vec![1; 32], String::new());
+                .create_login_msg(String::new(), String::new(), vec![1; 32]);
             assert_eq!(
                 request.login_request().password.is_empty(),
                 method == "request-approval"
@@ -135,7 +135,7 @@ mod tests {
                         assert!(lc.set_login_method("request-approval"));
                     }
                     assert_eq!(lc.get_conn_token(), token);
-                    let request = lc.create_login_msg(String::new(), String::new(), vec![4; 32], String::new());
+                    let request = lc.create_login_msg(String::new(), String::new(), vec![4; 32]);
                     assert_eq!(request.login_request().password.is_empty(), skip);
                 }
                 let (mut stream, mut peer) = connection().await;

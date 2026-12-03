@@ -2832,6 +2832,7 @@ struct ConnToken {
 #[derive(Default)]
 pub struct LoginConfigHandler {
     id: String,
+    account_trust_token: String,
     pub conn_type: ConnType,
     pub is_terminal_admin: bool,
     hash: Hash,
@@ -3784,7 +3785,6 @@ impl LoginConfigHandler {
         os_username: String,
         os_password: String,
         password: Vec<u8>,
-        account_trust_token: String,
     ) -> Message {
         let my_id = Config::get_id();
         let (my_id, pure_id) = if let Some((id, _, _)) = self.other_server.as_ref() {
@@ -3872,7 +3872,7 @@ impl LoginConfigHandler {
             os_login,
             hwid,
             avatar,
-            account_trust_token,
+            account_trust_token: self.account_trust_token.clone(),
             ..Default::default()
         };
         if self.skips_saved_password() {
@@ -4848,17 +4848,13 @@ async fn send_login(
     trust: &mut crate::trusted_devices::client::Session,
     peer: &mut Stream,
 ) -> ResultType<()> {
-    let peer_id = match lc.read() {
-        Ok(handler) => handler.id.clone(),
-        Err(_) => String::new(),
-    };
+    let peer_id = lc.read().unwrap().id.clone();
     let account_trust_token = crate::account_trust::fetch_token(&peer_id).await;
-    let msg_out = match lc.read() {
-        Ok(handler) => {
-            handler.create_login_msg(os_username, os_password, password, account_trust_token)
-        }
-        Err(err) => bail!("login config lock poisoned: {err}"),
-    };
+    lc.write().unwrap().account_trust_token = account_trust_token;
+    let msg_out = lc
+        .read()
+        .unwrap()
+        .create_login_msg(os_username, os_password, password);
     let msg_out = trust.login(msg_out).await?;
     peer.send(&msg_out).await
 }
@@ -4926,23 +4922,14 @@ async fn send_switch_login_request(
     msg_out.set_switch_sides_response(SwitchSidesResponse {
         uuid: Bytes::from(uuid.as_bytes().to_vec()),
         lr: hbb_common::protobuf::MessageField::some({
-            let peer_id = lc
-                .read()
-                .map(|handler| handler.id.clone())
-                .unwrap_or_default();
+            let peer_id = lc.read().unwrap().id.clone();
             let account_trust_token = crate::account_trust::fetch_token(&peer_id).await;
-            match lc.read() {
-                Ok(handler) => handler
-                    .create_login_msg(
-                        "".to_owned(),
-                        "".to_owned(),
-                        vec![],
-                        account_trust_token,
-                    )
-                    .login_request()
-                    .to_owned(),
-                Err(_) => return,
-            }
+            lc.write().unwrap().account_trust_token = account_trust_token;
+            lc.read()
+                .unwrap()
+                .create_login_msg("".to_owned(), "".to_owned(), vec![])
+                .login_request()
+                .to_owned()
         }),
         ..Default::default()
     });

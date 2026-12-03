@@ -8,15 +8,20 @@
 
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use hbb_common::base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
-use hbb_common::base64::Engine;
-use hbb_common::config::Config;
-use hbb_common::sodiumoxide::crypto::sign;
+use hbb_common::{
+    base64::{
+        engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD},
+        Engine,
+    },
+    config::Config,
+    sodiumoxide::crypto::sign,
+};
 use serde::Deserialize;
 
-pub const OPTION_ENABLE: &str = "enable-account-trust";
-pub const OPTION_PUBKEY: &str = "account-trust-pubkey";
-pub const OPTION_TOKEN: &str = "account-access-token";
+pub use base::config::keys::{
+    OPTION_ACCOUNT_ACCESS_TOKEN as OPTION_TOKEN, OPTION_ACCOUNT_TRUST_PUBKEY as OPTION_PUBKEY,
+    OPTION_ENABLE_ACCOUNT_TRUST as OPTION_ENABLE,
+};
 
 const CLOCK_SKEW_SECS: i64 = 30;
 const TRUST_TTL_SECS: i64 = 60;
@@ -159,16 +164,16 @@ pub async fn presented_token_authorizes(token: &str, my_id: &str, peer_id: &str)
 }
 
 pub fn spawn_push_enabled(enabled: bool) {
-    std::thread::spawn(move || {
-        let runtime = match hbb_common::tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-        {
-            Ok(runtime) => runtime,
-            Err(_) => return,
-        };
-        runtime.block_on(push_enabled(enabled));
-    });
+    match hbb_common::tokio::runtime::Handle::try_current() {
+        Ok(handle) => {
+            handle.spawn(async move {
+                push_enabled(enabled).await;
+            });
+        }
+        Err(err) => {
+            log::warn!("account trust setting was not sent to the server: {err}");
+        }
+    }
 }
 
 pub fn spawn_push_current() {
@@ -187,7 +192,9 @@ async fn push_enabled(enabled: bool) {
     let Ok(body) = serde_json::to_string(&serde_json::json!({ "enabled": enabled })) else {
         return;
     };
-    let _ = post_json(&url, body, &access).await;
+    if post_json(&url, body, &access).await.is_none() {
+        log::warn!("account trust setting was not accepted by the server");
+    }
 }
 
 fn api_url(path: &str) -> Option<String> {

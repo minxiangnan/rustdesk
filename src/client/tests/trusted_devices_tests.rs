@@ -10,7 +10,7 @@ async fn existing_legacy_consent_is_preserved_across_upgrades() {
         .config
         .options
         .insert("trust-this-device".into(), "Y".into());
-    let request = login.create_login_msg(String::new(), String::new(), vec![1; 32], String::new());
+    let request = login.create_login_msg(String::new(), String::new(), vec![1; 32]);
     let Some(message::Union::LoginRequest(request)) = request.union else {
         panic!("expected a login request");
     };
@@ -28,7 +28,7 @@ async fn corrupt_credentials_do_not_block_password_login(login: &LoginConfigHand
     let saved = std::fs::read(&path).unwrap();
     std::fs::write(&path, b"invalid cached credential").unwrap();
     let mut trust = Session::new(login, true, Some(&[1; 32])).unwrap();
-    let request = login.create_login_msg(String::new(), String::new(), vec![1; 32], String::new());
+    let request = login.create_login_msg(String::new(), String::new(), vec![1; 32]);
     let outgoing = trust.login(request.clone()).await;
     let stored = std::fs::read(&path).unwrap();
     std::fs::write(&path, saved).unwrap();
@@ -69,7 +69,7 @@ async fn verified_channel_controls_tokens(login: &LoginConfigHandler) {
     trust.response(&success).await.unwrap();
     assert_eq!(PeerConfig::peers(Some(vec![login.id.clone()])).len(), 1);
     another_connection_cannot_supply_this_streams_token(&mut trust).await;
-    let request = login.create_login_msg(String::new(), String::new(), vec![1; 32], String::new());
+    let request = login.create_login_msg(String::new(), String::new(), vec![1; 32]);
     assert_eq!(sent_token(&mut trust, &request).await, token);
     for mut unverified in [
         Session::new(login, false, Some(&[1; 32])).unwrap(),
@@ -112,7 +112,7 @@ async fn another_connection_cannot_supply_this_streams_token(
     let request = login
         .read()
         .unwrap()
-        .create_login_msg(String::new(), String::new(), vec![1; 32], String::new());
+        .create_login_msg(String::new(), String::new(), vec![1; 32]);
     assert!(!sent_token(trust, &request).await.is_empty());
     assert!(!peer.is_secured());
     send_login(
