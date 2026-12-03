@@ -81,10 +81,15 @@ impl LocalFile {
 
     pub fn try_open(relative_root: &Path, path: &Path) -> Result<Self, CliprdrError> {
         let descriptor_name = Self::validated_descriptor_name(relative_root, path)?;
-        let mt = std::fs::metadata(path).map_err(|e| CliprdrError::FileError {
+        let mt = std::fs::symlink_metadata(path).map_err(|e| CliprdrError::FileError {
             path: path.to_string_lossy().to_string(),
             err: e,
         })?;
+        if mt.file_type().is_symlink() {
+            return Err(CliprdrError::InvalidRequest {
+                description: "symlink is not allowed in a clipboard file list".to_string(),
+            });
+        }
         let size = mt.len() as u64;
         let is_dir = mt.is_dir();
         let read_only = mt.permissions().readonly();
@@ -276,13 +281,19 @@ pub(super) fn construct_file_list(paths: &[PathBuf]) -> Result<Vec<LocalFile>, C
         }
         visited.insert(path.to_path_buf());
 
-        let local_file = LocalFile::try_open(relative_root, path)?;
-        file_list.push(local_file);
-
-        let mt = std::fs::metadata(path).map_err(|e| CliprdrError::FileError {
+        let mt = std::fs::symlink_metadata(path).map_err(|e| CliprdrError::FileError {
             path: path.to_string_lossy().to_string(),
             err: e,
         })?;
+        // metadata()/read_dir() follow links. A link inside the copied folder
+        // would otherwise be listed under that folder and its target read.
+        if mt.file_type().is_symlink() {
+            log::info!("skip symlink in clipboard file list: {}", path.display());
+            return Ok(());
+        }
+
+        let local_file = LocalFile::try_open(relative_root, path)?;
+        file_list.push(local_file);
 
         if mt.is_dir() {
             let dir = std::fs::read_dir(path).map_err(|e| CliprdrError::FileError {
@@ -330,7 +341,10 @@ mod file_list_test {
 
     use crate::{platform::unix::filetype::FileDescription, CliprdrError};
 
-    use super::{LocalFile, FILE_DESCRIPTOR_SIZE, MAX_FILE_NAME_CODE_UNITS, UTF16_CODE_UNIT_SIZE};
+    use super::{
+        construct_file_list, LocalFile, FILE_DESCRIPTOR_SIZE, MAX_FILE_NAME_CODE_UNITS,
+        UTF16_CODE_UNIT_SIZE,
+    };
 
     #[inline]
     fn generate_tree(prefix: &str) -> Vec<LocalFile> {
@@ -492,5 +506,42 @@ mod file_list_test {
         let time = SystemTime::UNIX_EPOCH - Duration::from_secs(1);
         assert_eq!(encoded_last_write_time(time)?, 116_444_736_000_000_000);
         Ok(())
+    }
+
+    #[test]
+    fn clipboard_file_list_does_not_follow_a_symlink() {
+        let root = std::env::temp_dir().join(format!(
+            "rustdesk-clip-symlink-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(SystemTime::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("folder")).unwrap();
+        std::fs::write(root.join("secret.txt"), b"secret").unwrap();
+        std::fs::write(root.join("folder").join("real.txt"), b"real").unwrap();
+        std::os::unix::fs::symlink(root.join("secret.txt"), root.join("folder").join("link"))
+            .unwrap();
+
+        let listed = construct_file_list(&[root.join("folder")]).unwrap();
+        let names: Vec<_> = listed
+            .iter()
+            .map(|file| file.descriptor_name.clone())
+            .collect();
+        assert!(names.iter().any(|name| name.ends_with("real.txt")));
+        assert!(names
+            .iter()
+            .all(|name| !name.contains("secret") && !name.ends_with("link")));
+
+        let only_link = construct_file_list(&[root.join("folder").join("link")]).unwrap();
+        assert!(only_link.is_empty());
+        assert!(matches!(
+            LocalFile::try_open(&root.join("folder"), &root.join("folder").join("link")),
+            Err(CliprdrError::InvalidRequest { .. })
+        ));
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
