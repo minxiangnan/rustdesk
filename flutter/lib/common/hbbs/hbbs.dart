@@ -32,6 +32,7 @@ class UserPayload {
   String? verifier;
   UserStatus status;
   bool isAdmin = false;
+  String trustPubkey = '';
 
   UserPayload.fromJson(Map<String, dynamic> json)
       : name = json['name'] ?? '',
@@ -40,6 +41,7 @@ class UserPayload {
         email = json['email'] ?? '',
         note = json['note'] ?? '',
         verifier = json['verifier'],
+        trustPubkey = json['trust_pubkey'] ?? '',
         status = json['status'] == 0
             ? UserStatus.kDisabled
             : json['status'] == -1
@@ -57,6 +59,7 @@ class UserPayload {
           : status == UserStatus.kUnverified
               ? -1
               : 1,
+      'trust_pubkey': trustPubkey,
     };
     return map;
   }

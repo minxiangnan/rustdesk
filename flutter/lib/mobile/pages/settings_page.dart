@@ -763,6 +763,17 @@ class _SettingsState extends State<SettingsPage> with WidgetsBindingObserver {
                   }
                 },
               ),
+              SettingsTile.switchTile(
+                key: ValueKey(mainGetBoolOptionSync(kOptionEnableAccountTrust)),
+                title: Text(translate(
+                    'Let devices on this account connect without a password')),
+                initialValue:
+                    mainGetBoolOptionSync(kOptionEnableAccountTrust),
+                onToggle: (v) async {
+                  await mainSetBoolOption(kOptionEnableAccountTrust, v);
+                  setState(() {});
+                },
+              ),
             ],
           ),
         SettingsSection(title: Text(translate("Settings")), tiles: [

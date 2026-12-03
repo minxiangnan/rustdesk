@@ -259,7 +259,20 @@ pub fn set_local_option(key: String, value: String) {
     if key == keys::OPTION_ALLOW_UNICODE_INPUT {
         crate::keyboard::client::set_unicode_input_enabled(value == "Y");
     }
-    LocalConfig::set_option(key.clone(), value);
+    if key == "access_token" {
+        set_option(crate::account_trust::OPTION_TOKEN.to_owned(), value.clone());
+        if value.is_empty() {
+            set_option(crate::account_trust::OPTION_PUBKEY.to_owned(), String::new());
+        } else {
+            crate::account_trust::spawn_push_current();
+        }
+    } else if key == "user_info" {
+        set_option(
+            crate::account_trust::OPTION_PUBKEY.to_owned(),
+            crate::account_trust::pubkey_from_user_info(&value),
+        );
+    }
+    LocalConfig::set_option(key, value);
 }
 
 /// Resolve relative avatar path (e.g. "/avatar/xxx") to absolute URL
@@ -509,7 +522,14 @@ pub fn set_option(key: String, value: String) {
     #[cfg(any(target_os = "android", target_os = "ios"))]
     {
         let _nat = crate::CheckTestNatType::new();
-        Config::set_option(key, value);
+        Config::set_option(key.clone(), value.clone());
+    }
+    if key == crate::account_trust::OPTION_ENABLE {
+        let enabled = hbb_common::config::option2bool(
+            crate::account_trust::OPTION_ENABLE,
+            &value,
+        );
+        crate::account_trust::spawn_push_enabled(enabled);
     }
 }
 

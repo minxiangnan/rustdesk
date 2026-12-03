@@ -315,6 +315,7 @@ enum ConnAuditPrimaryAuth {
     TemporaryPassword = 2,
     PermanentPassword = 3,
     SwitchSides = 4,
+    AccountTrust = 5,
 }
 
 impl ConnAuditPrimaryAuth {
@@ -1939,6 +1940,7 @@ impl Connection {
         if !self.check_trusted_device().await {
             return false;
         }
+        self.lr.account_trust_token.clear();
         self.lr.trusted_device_v2_token.clear();
         self.authorized = true;
         self.unauthorized_id = None;
@@ -2970,7 +2972,7 @@ impl Connection {
             }
         }
         // After handling CloseReason messages, proceed to process other message types
-        if let Some(message::Union::LoginRequest(lr)) = msg.union {
+        if let Some(message::Union::LoginRequest(mut lr)) = msg.union {
             if !self.check_login_scope(&lr).await {
                 return false;
             }
@@ -3106,7 +3108,22 @@ impl Connection {
                 crate::get_builtin_option(keys::OPTION_ALLOW_LOGON_SCREEN_PASSWORD) == "Y"
                     && is_logon();
 
-            if (password::approve_mode() == ApproveMode::Click && !allow_logon_screen_password)
+            let trust_token = std::mem::take(&mut lr.account_trust_token);
+            self.lr.account_trust_token.clear();
+            if crate::account_trust::presented_token_authorizes(
+                &trust_token,
+                &Config::get_id(),
+                &lr.my_id,
+            )
+            .await
+            {
+                self.set_conn_audit_primary_auth(ConnAuditPrimaryAuth::AccountTrust);
+                if !self.send_logon_response_and_keep_alive().await {
+                    return false;
+                }
+                self.try_start_cm(lr.my_id, lr.my_name, self.authorized);
+            } else if (password::approve_mode() == ApproveMode::Click
+                && !allow_logon_screen_password)
                 || password::approve_mode() == ApproveMode::Both && !password::has_valid_password()
             {
                 #[cfg(not(any(target_os = "android", target_os = "ios")))]
