@@ -299,8 +299,25 @@ async fn wait_for_retry(delay: f32, restarted: tokio::sync::futures::Notified<'_
 pub struct RendezvousMediator {
     addr: TargetAddr<'static>,
     host: String,
+    /// hbbs answered a LAN probe. TCP back to it, and hbbr on that machine, use this
+    /// address. `host` stays the configured name so a remote peer is still told the DDNS name.
+    lan_hbbs: Option<SocketAddr>,
     host_prefix: String,
     keep_alive: i32,
+}
+
+/// Registration to the configured host produced no answer. A private hbbs that answers
+/// the probe is the same server reached without NAT hairpin.
+async fn adopt_lan_udp(
+    host: &str,
+) -> Option<(FramedSocket, TargetAddr<'static>, SocketAddr)> {
+    if !crate::lan::lan_fallback_allowed() {
+        return None;
+    }
+    let lan = crate::lan::discover_lan_rendezvous(crate::lan::rendezvous_port_of(host)).await?;
+    log::info!("rendezvous {host} not answering, registering via LAN {lan}");
+    let (socket, addr) = new_udp_for(&lan.to_string(), CONNECT_TIMEOUT).await.ok()?;
+    Some((socket, addr, lan))
 }
 
 impl RendezvousMediator {
@@ -414,10 +431,17 @@ impl RendezvousMediator {
     pub async fn start_udp(server: ServerPtr, host: String) -> ResultType<()> {
         let host = check_port(&host, RENDEZVOUS_PORT);
         log::info!("start udp: {host}");
-        let (mut socket, mut addr) = new_udp_for(&host, CONNECT_TIMEOUT).await?;
+        let (mut socket, mut addr, lan_hbbs) = match new_udp_for(&host, CONNECT_TIMEOUT).await {
+            Ok((socket, addr)) => (socket, addr, None),
+            Err(err) => match adopt_lan_udp(&host).await {
+                Some((socket, addr, lan)) => (socket, addr, Some(lan)),
+                None => return Err(err),
+            },
+        };
         let mut rz = Self {
             addr: addr.clone(),
             host: host.clone(),
+            lan_hbbs,
             host_prefix: Self::get_host_prefix(&host),
             keep_alive: crate::DEFAULT_KEEP_ALIVE,
         };
@@ -433,6 +457,7 @@ impl RendezvousMediator {
         let mut last_register_resp: Option<Instant> = None;
         let mut last_register_sent: Option<Instant> = None;
         let mut last_dns_check = Instant::now();
+        let mut last_lan_probe: Option<Instant> = None;
         let mut old_latency = 0;
         let mut ema_latency = 0;
         loop {
@@ -507,15 +532,44 @@ impl RendezvousMediator {
                             if fails >= MAX_FAILS2 {
                                 Config::update_latency(&host, -1);
                                 old_latency = 0;
+                                let mut dns_err = None;
+                                let mut refreshed = false;
                                 if last_dns_check.elapsed().as_millis() as i64 > DNS_INTERVAL {
                                     // in some case of network reconnect (dial IP network),
                                     // old UDP socket not work any more after network recover
-                                    if let Some((s, new_addr)) = socket_client::rebind_udp_for(&rz.host).await? {
+                                    match socket_client::rebind_udp_for(&rz.host).await {
+                                        Ok(Some((s, new_addr))) => {
+                                            refreshed = new_addr.to_string() != addr.to_string();
+                                            socket = s;
+                                            rz.addr = new_addr.clone();
+                                            addr = new_addr;
+                                            rz.lan_hbbs = None;
+                                        }
+                                        Ok(None) => {}
+                                        Err(err) => dns_err = Some(err),
+                                    }
+                                    last_dns_check = Instant::now();
+                                }
+                                // A freshly resolved address gets this registration before a LAN
+                                // probe. An unchanged address is still the one that is not answering.
+                                let lan_due = last_lan_probe
+                                    .map(|at| at.elapsed().as_millis() as i64 > DNS_INTERVAL)
+                                    .unwrap_or(true);
+                                if !refreshed && rz.lan_hbbs.is_none() && lan_due {
+                                    last_lan_probe = Some(Instant::now());
+                                    if let Some((s, new_addr, lan)) = adopt_lan_udp(&rz.host).await {
                                         socket = s;
                                         rz.addr = new_addr.clone();
                                         addr = new_addr;
+                                        rz.lan_hbbs = Some(lan);
+                                        fails = 0;
+                                        dns_err = None;
                                     }
-                                    last_dns_check = Instant::now();
+                                }
+                                if let Some(err) = dns_err {
+                                    if rz.lan_hbbs.is_none() {
+                                        return Err(err);
+                                    }
                                 }
                             } else if fails >= MAX_FAILS1 {
                                 Config::update_latency(&host, 0);
@@ -636,12 +690,29 @@ impl RendezvousMediator {
     pub async fn start_tcp(server: ServerPtr, host: String) -> ResultType<()> {
         let host = check_port(&host, RENDEZVOUS_PORT);
         log::info!("start tcp: {}", hbb_common::websocket::check_ws(&host));
-        let mut conn = connect_tcp(host.clone(), CONNECT_TIMEOUT).await?;
+        let mut lan_hbbs = None;
+        let mut conn = connect_tcp(host.clone(), CONNECT_TIMEOUT).await;
+        if conn.is_err() && crate::lan::lan_fallback_allowed() {
+            if let Some(lan) =
+                crate::lan::discover_lan_rendezvous(crate::lan::rendezvous_port_of(&host)).await
+            {
+                log::info!("rendezvous {host} unreachable, registering via LAN {lan}");
+                match connect_tcp(lan.to_string(), CONNECT_TIMEOUT).await {
+                    Ok(stream) => {
+                        lan_hbbs = Some(lan);
+                        conn = Ok(stream);
+                    }
+                    Err(err) => log::info!("LAN rendezvous {lan} failed: {err}"),
+                }
+            }
+        }
+        let mut conn = conn?;
         let key = crate::get_key(true).await;
         crate::secure_tcp(&mut conn, &key).await?;
         let mut rz = Self {
             addr: conn.local_addr().into_target_addr()?,
             host: host.clone(),
+            lan_hbbs,
             host_prefix: Self::get_host_prefix(&host),
             keep_alive: crate::DEFAULT_KEEP_ALIVE,
         };
@@ -757,7 +828,7 @@ impl RendezvousMediator {
             secure,
         );
 
-        let mut socket = connect_tcp(&*self.host, CONNECT_TIMEOUT).await?;
+        let mut socket = connect_tcp(&*self.reach_host(), CONNECT_TIMEOUT).await?;
         // A relay response carrying an answer carries this machine's ICE candidates with it, so
         // that half goes out only on an encrypted channel. A server that does not complete the
         // exchange loses the answer, not the relay: the response goes without it, on a fresh
@@ -769,7 +840,7 @@ impl RendezvousMediator {
             if let Err(err) = crate::secure_tcp_required(&mut socket, &key).await {
                 log::warn!("relaying without the WebRTC answer, it cannot be encrypted: {err}");
                 webrtc_sdp_answer = String::new();
-                socket = connect_tcp(&*self.host, CONNECT_TIMEOUT).await?;
+                socket = connect_tcp(&*self.reach_host(), CONNECT_TIMEOUT).await?;
             }
         }
 
@@ -788,9 +859,11 @@ impl RendezvousMediator {
         }
         msg_out.set_relay_response(rr);
         socket.send(&msg_out).await?;
+        let lan_relay = self.lan_relay_target(&relay_server);
         crate::create_relay_connection(
             server,
             relay_server,
+            lan_relay,
             uuid,
             peer_addr,
             secure,
@@ -880,7 +953,7 @@ impl RendezvousMediator {
             );
             bail!("no place among the punches in flight");
         };
-        let mut socket = connect_tcp(&*self.host, CONNECT_TIMEOUT).await?;
+        let mut socket = connect_tcp(&*self.reach_host(), CONNECT_TIMEOUT).await?;
         let local_addr = socket.local_addr();
         // we saw invalid local_addr while using proxy, local_addr.ip() == "::1"
         let local_addr: SocketAddr =
@@ -969,7 +1042,7 @@ impl RendezvousMediator {
         });
 
         {
-            let host = self.host.clone();
+            let host = self.reach_host();
             let socket_addr = return_route.clone();
             let session_key_for_ice = session_key.clone();
             tokio::spawn(async move {
@@ -1208,7 +1281,7 @@ impl RendezvousMediator {
             // is made — the controller keeps its request socket for trickled ICE.
             let mut msg_out = Message::new();
             msg_out.set_punch_hole_sent(msg_punch);
-            let mut socket = connect_tcp(&*self.host, CONNECT_TIMEOUT).await?;
+            let mut socket = connect_tcp(&*self.reach_host(), CONNECT_TIMEOUT).await?;
             // The answer goes out only on a channel that is actually encrypted; otherwise this
             // WebRTC attempt is abandoned and the controller falls back to its other transports.
             crate::secure_tcp_required(&mut socket, &crate::get_key(true).await).await?;
@@ -1217,7 +1290,7 @@ impl RendezvousMediator {
         }
         log::debug!("Punch tcp hole to {:?}", peer_addr);
         let mut socket = {
-            let socket = connect_tcp(&*self.host, CONNECT_TIMEOUT).await?;
+            let socket = connect_tcp(&*self.reach_host(), CONNECT_TIMEOUT).await?;
             let local_addr = socket.local_addr();
             // key important here for punch hole to tell my gateway incoming peer is safe.
             // Awaited rather than spawned so the mapping exists before `PunchHoleSent` goes out;
@@ -1258,7 +1331,7 @@ impl RendezvousMediator {
     ) -> ResultType<()> {
         let mut msg_out = Message::new();
         msg_out.set_punch_hole_sent(msg_punch);
-        let (socket, addr) = new_direct_udp_for(&self.host).await?;
+        let (socket, addr) = new_direct_udp_for(&self.reach_host()).await?;
         let data = msg_out.write_to_bytes()?;
         socket.send_to(&data, addr).await?;
         // The reply is out, and with it the answer and the v6 address: declined is the listen
@@ -1369,6 +1442,17 @@ impl RendezvousMediator {
         });
         socket.send(&msg_out).await?;
         Ok(())
+    }
+
+    fn reach_host(&self) -> String {
+        self.lan_hbbs
+            .map(|addr| addr.to_string())
+            .unwrap_or_else(|| self.host.clone())
+    }
+
+    fn lan_relay_target(&self, relay_server: &str) -> Option<String> {
+        let lan = self.lan_hbbs?;
+        crate::lan::lan_relay_target(relay_server, &self.host, &lan.to_string())
     }
 
     fn get_relay_server(&self, provided_by_rendezvous_server: String) -> String {
@@ -1838,6 +1922,7 @@ mod tests {
         let mediator = RendezvousMediator {
             addr: host.into_target_addr().unwrap(),
             host: host.to_string(),
+            lan_hbbs: None,
             host_prefix: String::new(),
             keep_alive: 0,
         };
@@ -1904,6 +1989,7 @@ mod tests {
         let mediator = RendezvousMediator {
             addr: host.into_target_addr().unwrap(),
             host: host.to_string(),
+            lan_hbbs: None,
             host_prefix: String::new(),
             keep_alive: 0,
         };

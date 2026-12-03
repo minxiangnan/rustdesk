@@ -369,6 +369,7 @@ pub(crate) async fn accept_connection(
 pub async fn create_relay_connection(
     server: ServerPtr,
     relay_server: String,
+    lan_relay: Option<String>,
     uuid: String,
     peer_addr: SocketAddr,
     secure: bool,
@@ -378,6 +379,7 @@ pub async fn create_relay_connection(
     if let Err(err) = create_relay_connection_(
         server,
         relay_server,
+        lan_relay,
         uuid.clone(),
         peer_addr,
         secure,
@@ -398,6 +400,7 @@ pub async fn create_relay_connection(
 async fn create_relay_connection_(
     server: ServerPtr,
     relay_server: String,
+    lan_relay: Option<String>,
     uuid: String,
     peer_addr: SocketAddr,
     secure: bool,
@@ -407,11 +410,8 @@ async fn create_relay_connection_(
     // The proxy's address family does not constrain the relay target.
     let relay_server = crate::check_port(relay_server, RELAY_PORT);
     let use_ws_proxy = Config::is_proxy() && is_ws_endpoint(&check_ws(&relay_server));
-    let mut stream = socket_client::connect_tcp(
-        socket_client::ipv4_to_ipv6(relay_server, ipv4 || use_ws_proxy),
-        CONNECT_TIMEOUT,
-    )
-    .await?;
+    let target = socket_client::ipv4_to_ipv6(relay_server, ipv4 || use_ws_proxy);
+    let mut stream = crate::lan::connect_tcp_trying_lan(target, lan_relay).await?;
     let mut msg_out = RendezvousMessage::new();
     let licence_key = crate::get_key(true).await;
     msg_out.set_request_relay(RequestRelay {

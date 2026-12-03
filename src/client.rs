@@ -823,6 +823,7 @@ impl Client {
         // into_inner() once the stream is adopted into a connection attempt.
         let mut webrtc_offerer = webrtc_offerer.map(OffererGuard::new);
         let mut start = Instant::now();
+        let configured_rendezvous = rendezvous_server.clone();
         let mut socket = connect_tcp(&*rendezvous_server, CONNECT_TIMEOUT).await;
         debug_assert!(!servers.contains(&rendezvous_server));
         let rtt = start.elapsed();
@@ -840,6 +841,25 @@ impl Client {
             crate::refresh_rendezvous_server();
         } else if !contained {
             crate::refresh_rendezvous_server();
+        }
+        if socket.is_err() && crate::lan::lan_fallback_allowed() {
+            if let Some(lan) = crate::lan::discover_lan_rendezvous(crate::lan::rendezvous_port_of(
+                &configured_rendezvous,
+            ))
+            .await
+            {
+                let lan_host = lan.to_string();
+                log::info!(
+                    "rendezvous {configured_rendezvous} unreachable, trying LAN {lan_host}"
+                );
+                match connect_tcp(lan_host.as_str(), CONNECT_TIMEOUT).await {
+                    Ok(stream) => {
+                        rendezvous_server = lan_host;
+                        socket = Ok(stream);
+                    }
+                    Err(err) => log::info!("LAN rendezvous {lan_host} failed: {err}"),
+                }
+            }
         }
         log::info!("rendezvous server: {}", rendezvous_server);
         let mut socket = socket?;
@@ -1126,10 +1146,16 @@ impl Client {
                         // coordinates a FRESH uuid via the rendezvous server, so it works even if
                         // the raced create_relay already consumed the original uuid pairing.
                         let relay_server_rr = rr.relay_server.clone();
+                        let lan_relay = crate::lan::lan_relay_target(
+                            &rr.relay_server,
+                            &configured_rendezvous,
+                            &rendezvous_server,
+                        );
                         let fut = Self::create_relay(
                             &peer,
                             rr.uuid,
                             rr.relay_server,
+                            lan_relay,
                             &key,
                             conn_type,
                             my_addr.is_ipv4(),
@@ -1217,10 +1243,16 @@ impl Client {
                                     e
                                 );
                                 drop(webrtc_guard.take());
+                                let lan_relay = crate::lan::lan_relay_target(
+                                    &relay_server_rr,
+                                    &configured_rendezvous,
+                                    &rendezvous_server,
+                                );
                                 let mut relay_conn = Self::request_relay(
                                     &peer,
                                     relay_server_rr,
                                     &rendezvous_server,
+                                    lan_relay,
                                     !signed_id_pk.is_empty(),
                                     &key,
                                     &token,
@@ -1374,6 +1406,7 @@ impl Client {
                 signed_id_pk,
                 &relay_server,
                 &rendezvous_server,
+                &configured_rendezvous,
                 time_used,
                 peer_nat_type,
                 my_nat_type,
@@ -1403,6 +1436,7 @@ impl Client {
         signed_id_pk: Vec<u8>,
         relay_server: &str,
         rendezvous_server: &str,
+        configured_rendezvous: &str,
         punch_time_used: u64,
         peer_nat_type: NatType,
         my_nat_type: i32,
@@ -1424,6 +1458,8 @@ impl Client {
         Option<KcpStream>,
         &'static str,
     )> {
+        let lan_relay =
+            crate::lan::lan_relay_target(relay_server, configured_rendezvous, rendezvous_server);
         // Guard the offerer for the whole of connect(): any early return — cancellation during the
         // awaits below, the relay override, or a secure_connection failure — closes its pc via the
         // guard's drop. Disarmed only once WebRTC is the confirmed winning, secured transport.
@@ -1556,6 +1592,7 @@ impl Client {
                     peer_id,
                     relay_server.to_owned(),
                     rendezvous_server,
+                    lan_relay.clone(),
                     !signed_id_pk.is_empty(),
                     key,
                     token,
@@ -1593,6 +1630,7 @@ impl Client {
                     peer_id,
                     relay_server.to_owned(),
                     rendezvous_server,
+                    lan_relay.clone(),
                     !signed_id_pk.is_empty(),
                     key,
                     token,
@@ -1791,6 +1829,7 @@ impl Client {
         peer: &str,
         relay_server: String,
         rendezvous_server: &str,
+        lan_relay: Option<String>,
         secure: bool,
         key: &str,
         token: &str,
@@ -1848,7 +1887,7 @@ impl Client {
         if !succeed {
             bail!("Timeout");
         }
-        Self::create_relay(peer, uuid, relay_server, key, conn_type, ipv4).await
+        Self::create_relay(peer, uuid, relay_server, lan_relay, key, conn_type, ipv4).await
     }
 
     /// Create a relay connection to the server.
@@ -1856,6 +1895,7 @@ impl Client {
         peer: &str,
         uuid: String,
         relay_server: String,
+        lan_relay: Option<String>,
         key: &str,
         conn_type: ConnType,
         ipv4: bool,
@@ -1864,12 +1904,10 @@ impl Client {
         // The proxy's address family does not constrain the relay target.
         let relay_server = check_port(relay_server, RELAY_PORT);
         let use_ws_proxy = Config::is_proxy() && is_ws_endpoint(&check_ws(&relay_server));
-        let mut conn = connect_tcp(
-            ipv4_to_ipv6(relay_server, ipv4 || use_ws_proxy),
-            CONNECT_TIMEOUT,
-        )
-        .await
-        .with_context(|| "Failed to connect to relay server")?;
+        let target = ipv4_to_ipv6(relay_server, ipv4 || use_ws_proxy);
+        let mut conn = crate::lan::connect_tcp_trying_lan(target, lan_relay)
+            .await
+            .with_context(|| "Failed to connect to relay server")?;
         let mut msg_out = RendezvousMessage::new();
         msg_out.set_request_relay(RequestRelay {
             licence_key: key.to_owned(),

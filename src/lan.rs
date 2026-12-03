@@ -350,3 +350,264 @@ async fn handle_received_peers(mut rx: UnboundedReceiver<config::DiscoveryPeer>)
     crate::flutter_ffi::main_load_lan_peers();
     Ok(())
 }
+
+/// Not this device's id: a probe that registered as ourselves would point hbbs at a socket
+/// that is about to be closed.
+const LAN_PROBE_ID: &str = "(:lan:)";
+
+/// Public-server clients have no home hbbs on the LAN. A proxy or websocket endpoint cannot
+/// be replaced by a raw private address.
+pub fn lan_fallback_allowed() -> bool {
+    !crate::using_public_server() && !Config::is_proxy() && !hbb_common::config::use_ws()
+}
+
+pub fn rendezvous_port_of(host: &str) -> u16 {
+    let host = hbb_common::socket_client::check_port(host, RENDEZVOUS_PORT);
+    hbb_common::socket_client::split_host_port(&host)
+        .map(|(_, port)| port as u16)
+        .filter(|port| *port > 0)
+        .unwrap_or(RENDEZVOUS_PORT as u16)
+}
+
+fn is_lan_v4(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(ip) => ip.is_private() || ip.is_loopback(),
+        IpAddr::V6(_) => false,
+    }
+}
+
+fn host_key(host: &str) -> String {
+    let name = hbb_common::socket_client::split_host_port(host)
+        .map(|(name, _)| name)
+        .unwrap_or_else(|| host.to_owned());
+    name.trim_matches(|c| c == '[' || c == ']')
+        .to_ascii_lowercase()
+}
+
+fn relay_port_of(relay: &str) -> u16 {
+    hbb_common::socket_client::split_host_port(relay)
+        .map(|(_, port)| port as u16)
+        .filter(|port| *port > 0)
+        .unwrap_or(hbb_common::config::RELAY_PORT as u16)
+}
+
+/// A `RegisterPeerResponse` from a private address is hbbs on this LAN. The port is the one
+/// we queried, not whatever a middlebox wrote on the reply.
+pub fn lan_rendezvous_from_reply(bytes: &[u8], from: SocketAddr, port: u16) -> Option<SocketAddr> {
+    if !is_lan_v4(from.ip()) {
+        return None;
+    }
+    let msg = Message::parse_from_bytes(bytes).ok()?;
+    match msg.union {
+        Some(rendezvous_message::Union::RegisterPeerResponse(_)) => {
+            Some(SocketAddr::new(from.ip(), port))
+        }
+        _ => None,
+    }
+}
+
+/// hbbr listens on the same machine as hbbs. When that machine was reached on a private
+/// address, and the configured relay name is the same host as the configured rendezvous
+/// name, the relay port on that private address is the same hbbr. The name told to the
+/// remote peer stays the configured relay string, so a DDNS name is still what it resolves.
+pub fn lan_relay_target(
+    relay_server: &str,
+    configured_host: &str,
+    connected_host: &str,
+) -> Option<String> {
+    let connected: SocketAddr = connected_host.parse().ok()?;
+    if !is_lan_v4(connected.ip()) {
+        return None;
+    }
+    let relay = host_key(relay_server);
+    let configured = host_key(configured_host);
+    let connected_ip = connected.ip().to_string();
+    // Same configured name (both the DDNS host), or the ID server was filled in as this
+    // private address and the relay is still the DDNS name of that machine.
+    if relay.is_empty()
+        || relay == connected_ip
+        || (relay != configured && configured != connected_ip)
+    {
+        return None;
+    }
+    Some(SocketAddr::new(connected.ip(), relay_port_of(relay_server)).to_string())
+}
+
+pub async fn connect_tcp_trying_lan(
+    public_target: String,
+    lan_target: Option<String>,
+) -> ResultType<hbb_common::Stream> {
+    if let Some(lan) = lan_target {
+        match hbb_common::socket_client::connect_tcp(lan.as_str(), config::CONNECT_TIMEOUT).await {
+            Ok(stream) => return Ok(stream),
+            Err(err) => log::info!("LAN relay {lan} failed ({err}), trying {public_target}"),
+        }
+    }
+    hbb_common::socket_client::connect_tcp(public_target, config::CONNECT_TIMEOUT).await
+}
+
+fn probe_bytes() -> Option<Vec<u8>> {
+    let mut msg = Message::new();
+    msg.set_register_peer(RegisterPeer {
+        id: LAN_PROBE_ID.to_owned(),
+        ..Default::default()
+    });
+    msg.write_to_bytes().ok()
+}
+
+/// Ask one address. Used by the LAN search and by the regression test.
+pub async fn query_rendezvous(target: SocketAddr) -> Option<SocketAddr> {
+    let socket = hbb_common::tokio::net::UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0))
+        .await
+        .ok()?;
+    let bytes = probe_bytes()?;
+    socket.send_to(&bytes, target).await.ok()?;
+    let mut buf = vec![0u8; 2048];
+    let (n, from) = hbb_common::timeout(800, socket.recv_from(&mut buf))
+        .await
+        .ok()?
+        .ok()?;
+    lan_rendezvous_from_reply(&buf[..n], from, target.port())
+}
+
+pub async fn discover_lan_rendezvous(port: u16) -> Option<SocketAddr> {
+    hbb_common::tokio::task::spawn_blocking(move || discover_lan_rendezvous_blocking(port))
+        .await
+        .ok()
+        .flatten()
+}
+
+fn discover_lan_rendezvous_blocking(port: u16) -> Option<SocketAddr> {
+    let sockets = create_broadcast_sockets();
+    if sockets.is_empty() {
+        return None;
+    }
+    let bytes = probe_bytes()?;
+    let dest = SocketAddr::from((Ipv4Addr::BROADCAST, port));
+    for socket in &sockets {
+        let _ = socket.send_to(&bytes, dest);
+    }
+    let deadline = Instant::now() + std::time::Duration::from_millis(800);
+    let mut buf = [0u8; 2048];
+    while Instant::now() < deadline {
+        let slice = deadline.saturating_duration_since(Instant::now());
+        let slice = slice.min(std::time::Duration::from_millis(50));
+        for socket in &sockets {
+            let _ = socket.set_read_timeout(Some(slice));
+            if let Ok((n, from)) = socket.recv_from(&mut buf) {
+                if let Some(addr) = lan_rendezvous_from_reply(&buf[..n], from, port) {
+                    return Some(addr);
+                }
+            }
+        }
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use std::net::{Ipv4Addr, SocketAddr};
+
+    use hbb_common::{protobuf::Message as _, rendezvous_proto::*};
+
+    use super::*;
+
+    fn register_peer_response() -> Vec<u8> {
+        let mut msg = RendezvousMessage::new();
+        msg.set_register_peer_response(RegisterPeerResponse::default());
+        msg.write_to_bytes().unwrap()
+    }
+
+    #[test]
+    fn a_private_register_response_is_the_rendezvous_address() {
+        let bytes = register_peer_response();
+        let from: SocketAddr = "192.168.1.5:40000".parse().unwrap();
+        assert_eq!(
+            lan_rendezvous_from_reply(&bytes, from, 21116),
+            Some("192.168.1.5:21116".parse().unwrap())
+        );
+    }
+
+    #[test]
+    fn a_public_or_unrelated_reply_is_not_a_rendezvous() {
+        let bytes = register_peer_response();
+        let public: SocketAddr = "1.1.1.1:21116".parse().unwrap();
+        assert!(lan_rendezvous_from_reply(&bytes, public, 21116).is_none());
+        let mut other = RendezvousMessage::new();
+        other.set_punch_hole(PunchHole::default());
+        let other = other.write_to_bytes().unwrap();
+        let lan: SocketAddr = "192.168.1.5:21116".parse().unwrap();
+        assert!(lan_rendezvous_from_reply(&other, lan, 21116).is_none());
+        assert!(lan_rendezvous_from_reply(b"nope", lan, 21116).is_none());
+    }
+
+    #[test]
+    fn relay_uses_the_lan_address_only_for_the_same_host_name() {
+        assert_eq!(
+            lan_relay_target(
+                "home.example:21117",
+                "home.example:21116",
+                "192.168.1.10:21116"
+            ),
+            Some("192.168.1.10:21117".to_owned())
+        );
+        assert_eq!(
+            lan_relay_target(
+                "Home.Example:21117",
+                "home.example",
+                "192.168.1.10:21116"
+            ),
+            Some("192.168.1.10:21117".to_owned())
+        );
+        assert!(lan_relay_target(
+            "other.example:21117",
+            "home.example:21116",
+            "192.168.1.10:21116"
+        )
+        .is_none());
+        assert!(lan_relay_target(
+            "home.example:21117",
+            "home.example:21116",
+            "203.0.113.5:21116"
+        )
+        .is_none());
+        assert!(lan_relay_target(
+            "192.168.1.10:21117",
+            "192.168.1.10:21116",
+            "192.168.1.10:21116"
+        )
+        .is_none());
+        assert_eq!(
+            lan_relay_target(
+                "home.example:21117",
+                "192.168.1.10:21116",
+                "192.168.1.10:21116"
+            ),
+            Some("192.168.1.10:21117".to_owned())
+        );
+    }
+
+    #[test]
+    fn query_rendezvous_reads_the_reply() {
+        hbb_common::tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async {
+                let listener = hbb_common::tokio::net::UdpSocket::bind("127.0.0.1:0")
+                    .await
+                    .unwrap();
+                let port = listener.local_addr().unwrap().port();
+                let reply = register_peer_response();
+                hbb_common::tokio::spawn(async move {
+                    let mut buf = [0u8; 2048];
+                    let (_, from) = listener.recv_from(&mut buf).await.unwrap();
+                    listener.send_to(&reply, from).await.unwrap();
+                });
+                let found = query_rendezvous(SocketAddr::from((Ipv4Addr::LOCALHOST, port)))
+                    .await
+                    .unwrap();
+                assert_eq!(found, SocketAddr::from((Ipv4Addr::LOCALHOST, port)));
+            });
+    }
+}
