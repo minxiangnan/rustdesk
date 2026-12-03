@@ -65,6 +65,7 @@ struct PasteTaskHandle {
     progress: PasteTaskProgress,
     target_dir: PathBuf,
     files: Vec<FileDescription>,
+    placeholder_path: Option<PathBuf>,
 }
 
 pub struct PasteTask {
@@ -97,7 +98,12 @@ impl PasteTask {
         }
     }
 
-    pub fn start(&mut self, target_dir: PathBuf, files: Vec<FileDescription>) {
+    pub fn start(
+        &mut self,
+        target_dir: PathBuf,
+        files: Vec<FileDescription>,
+        placeholder_path: Option<PathBuf>,
+    ) -> bool {
         let mut task_lock = self.handle.lock().unwrap();
         if task_lock
             .as_ref()
@@ -105,7 +111,7 @@ impl PasteTask {
             .unwrap_or(false)
         {
             log::error!("Previous paste task is not finished, ignore new request.");
-            return;
+            return false;
         }
         let total_size = files.iter().map(|f| f.size).sum();
         let mut task_handle = PasteTaskHandle {
@@ -126,6 +132,7 @@ impl PasteTask {
             },
             target_dir,
             files,
+            placeholder_path,
         };
         // Path validation and creation are not atomic. Local filesystem changes can
         // invalidate checked paths, and entries created before an error are not rolled back.
@@ -145,6 +152,7 @@ impl PasteTask {
             }
         }
         *task_lock = Some(task_handle);
+        true
     }
 
     pub fn cancel(&self) {
@@ -300,6 +308,7 @@ impl PasteTaskHandle {
                                 let f = create_new_file(&path)
                                     .map_err(|err| CliprdrError::FileError { path, err })?;
                                 Self::set_file_metadata(&f, file_desc);
+                                Self::apply_mode(Path::new(&path), file_desc.perm);
                             }
                         } else {
                             self.progress.list_index = i;
@@ -314,6 +323,7 @@ impl PasteTaskHandle {
                             path: path.to_string_lossy().to_string(),
                             err,
                         })?;
+                        Self::apply_mode(&path, file_desc.perm);
                     }
                     FileType::Symlink => {
                         // to-do: handle symlink
@@ -526,7 +536,10 @@ impl PasteTaskHandle {
             self.progress.error = Some(CliprdrError::InvalidRequest {
                 description: "Failed to download all files".to_string(),
             });
+            self.on_cancelled();
+            return;
         }
+        self.remove_placeholder();
     }
 
     fn on_error(&mut self, error: CliprdrError) {
@@ -538,6 +551,21 @@ impl PasteTaskHandle {
         self.remove_progress_completed();
         self.progress.file_handle = None;
         std::fs::remove_file(&self.progress.download_file_path).ok();
+        self.remove_placeholder();
+    }
+
+    fn remove_placeholder(&mut self) {
+        if let Some(path) = self.placeholder_path.take() {
+            std::fs::remove_file(path).ok();
+        }
+    }
+
+    fn apply_mode(path: &Path, perm: u16) {
+        if perm == 0 {
+            return;
+        }
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(u32::from(perm))).ok();
     }
 
     fn on_done(&mut self) -> Result<(), CliprdrError> {
@@ -578,6 +606,7 @@ impl PasteTaskHandle {
             }
         })?;
         Self::set_file_metadata2(&rename_to_path, file_desc);
+        Self::apply_mode(Path::new(&rename_to_path), file_desc.perm);
         self.progress.download_file_path = "".to_owned();
         self.progress.download_file_index = PasteTask::INVALID_FILE_INDEX;
         Ok(())
@@ -749,6 +778,7 @@ mod tests {
             },
             target_dir,
             files,
+            placeholder_path: None,
         }
     }
 
@@ -853,5 +883,58 @@ mod tests {
         ));
         assert!(!download_path.exists());
         assert!(!outside.join("file.txt").exists());
+    }
+
+    #[test]
+    fn placeholder_stays_until_the_transfer_finishes_and_mode_is_kept() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let (_temp, target, _) = test_directories();
+        let placeholder = target.join(".rustdesk_placeholder");
+        std::fs::write(&placeholder, b"").unwrap();
+        let data = b"payload";
+        let mut file = file_description("a.txt", FileType::File, data.len() as u64);
+        file.perm = 0o640;
+        let mut task = paste_task_handle(target.clone(), vec![file]);
+        task.placeholder_path = Some(placeholder.clone());
+        task.update_next(0).unwrap();
+        assert!(placeholder.exists());
+
+        task.handle_file_contents_response(FileContentsResponse {
+            conn_id: 0,
+            msg_flags: 1,
+            stream_id: 0,
+            requested_data: data.to_vec(),
+        })
+        .unwrap();
+        assert!(placeholder.exists());
+        task.on_finished();
+
+        assert!(!placeholder.exists());
+        assert_eq!(std::fs::read(target.join("a.txt")).unwrap(), data);
+        let mode = std::fs::metadata(target.join("a.txt"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o640);
+    }
+
+    #[test]
+    fn cancel_removes_the_placeholder_and_partial_download() {
+        let (_temp, target, _) = test_directories();
+        let placeholder = target.join(".rustdesk_placeholder");
+        std::fs::write(&placeholder, b"").unwrap();
+        let partial = target.join("a.txt.rddownload");
+        std::fs::write(&partial, b"partial").unwrap();
+        let mut task =
+            paste_task_handle(target, vec![file_description("a.txt", FileType::File, 8)]);
+        task.placeholder_path = Some(placeholder.clone());
+        task.progress.download_file_path = partial.to_string_lossy().to_string();
+
+        task.on_cancelled();
+
+        assert!(!placeholder.exists());
+        assert!(!partial.exists());
     }
 }

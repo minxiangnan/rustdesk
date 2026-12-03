@@ -283,8 +283,42 @@ pub fn send_data_exclude(conn_id: i32, data: ClipboardFile) {
 #[inline]
 #[cfg(feature = "unix-file-copy-paste")]
 fn send_data_to_all(data: ClipboardFile) {
-    // Need more tests to see if it's necessary to handle the error.
+    // Host clipboard updates use conn_id 0. Incoming sessions have an empty
+    // peer id; outgoing sessions carry the peer id and are notified by the
+    // client clipboard path, which only talks to the active session.
     for msg_channel in VEC_MSG_CHANNEL.read().unwrap().iter() {
+        if !msg_channel.peer_id.is_empty() {
+            continue;
+        }
         allow_err!(msg_channel.sender.send(data.clone()));
+    }
+}
+
+#[cfg(all(test, feature = "unix-file-copy-paste"))]
+mod send_tests {
+    use super::*;
+
+    struct RemoveChannels(i32, i32);
+
+    impl Drop for RemoveChannels {
+        fn drop(&mut self) {
+            remove_channel_by_conn_id(self.0);
+            remove_channel_by_conn_id(self.1);
+        }
+    }
+
+    #[test]
+    fn host_clipboard_update_reaches_incoming_sessions_only() {
+        let server_id = i32::MAX - 17;
+        let server_rx = get_rx_cliprdr_server(server_id);
+        let (client_id, client_rx) = get_rx_cliprdr_client("clipboard-route-test-peer");
+        let _cleanup = RemoveChannels(server_id, client_id);
+
+        send_data(0, ClipboardFile::TryEmpty).unwrap();
+        assert!(server_rx.try_lock().unwrap().try_recv().is_ok());
+        assert!(client_rx.try_lock().unwrap().try_recv().is_err());
+
+        send_data(client_id, ClipboardFile::TryEmpty).unwrap();
+        assert!(client_rx.try_lock().unwrap().try_recv().is_ok());
     }
 }

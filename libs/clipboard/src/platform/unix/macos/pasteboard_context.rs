@@ -15,7 +15,7 @@ use objc2_app_kit::{NSPasteboard, NSPasteboardTypeFileURL};
 use objc2_foundation::{NSArray, NSString};
 use std::{
     io,
-    path::Path,
+    path::{Path, PathBuf},
     sync::{
         mpsc::{channel, Receiver, RecvTimeoutError, Sender},
         Arc, Mutex,
@@ -319,23 +319,31 @@ impl PasteboardContext {
     ) -> Result<(), CliprdrError> {
         log::debug!("handle format data response, msg_flags: {msg_flags}");
         if msg_flags != 0x1 {
-            // return failure message?
+            remove_paste_placeholder();
+            return Err(CliprdrError::InvalidRequest {
+                description: format!("clipboard format data failed, msg_flags: {msg_flags}"),
+            });
         }
 
         let mut task_lock = self.paste_task.lock().unwrap();
-        let target_dir = PASTE_OBSERVER_INFO
+        let target_path = PASTE_OBSERVER_INFO
             .lock()
             .unwrap()
             .as_ref()
             .map(|task| task.target_path.clone());
-        // unreachable in normal case
-        let Some(target_dir) = target_dir.as_ref().map(|d| Path::new(d).parent()).flatten() else {
+        let Some(target_path) = target_path else {
             return Err(CliprdrError::CommonError {
                 description: "failed to get parent path".to_string(),
             });
         };
-        // unreachable in normal case
+        let Some(target_dir) = Path::new(&target_path).parent() else {
+            remove_paste_placeholder();
+            return Err(CliprdrError::CommonError {
+                description: "failed to get parent path".to_string(),
+            });
+        };
         if !target_dir.exists() {
+            remove_paste_placeholder();
             return Err(CliprdrError::CommonError {
                 description: "target path does not exist".to_string(),
             });
@@ -343,14 +351,19 @@ impl PasteboardContext {
         let target_dir = target_dir.to_owned();
         match FileDescription::parse_file_descriptors(format_data, conn_id) {
             Ok(files) => {
-                task_lock.start(target_dir, files);
+                let placeholder = take_paste_placeholder();
+                if !task_lock.start(target_dir, files, placeholder.clone()) {
+                    if let Some(path) = placeholder {
+                        std::fs::remove_file(path).ok();
+                    }
+                    return Err(CliprdrError::CommonError {
+                        description: "previous file paste task is not finished".to_string(),
+                    });
+                }
                 Ok(())
             }
             Err(e) => {
-                PASTE_OBSERVER_INFO
-                    .lock()
-                    .unwrap()
-                    .replace(PasteObserverInfo::default());
+                remove_paste_placeholder();
                 Err(e)
             }
         }
@@ -386,6 +399,21 @@ impl PasteboardContext {
     }
 }
 
+fn take_paste_placeholder() -> Option<PathBuf> {
+    let info = PASTE_OBSERVER_INFO.lock().unwrap().take()?;
+    if info.target_path.is_empty() {
+        None
+    } else {
+        Some(PathBuf::from(info.target_path))
+    }
+}
+
+fn remove_paste_placeholder() {
+    if let Some(path) = take_paste_placeholder() {
+        std::fs::remove_file(path).ok();
+    }
+}
+
 fn handle_paste_result(task_info: &PasteObserverInfo) {
     log::info!(
         "file {} is pasted to {}",
@@ -400,13 +428,21 @@ fn handle_paste_result(task_info: &PasteObserverInfo) {
         return;
     }
 
+    {
+        let current = PASTE_OBSERVER_INFO.lock().unwrap();
+        if current.as_ref().is_some_and(|info| {
+            !info.target_path.is_empty() && info.target_path == task_info.target_path
+        }) {
+            return;
+        }
+    }
     PASTE_OBSERVER_INFO
         .lock()
         .unwrap()
         .replace(task_info.clone());
-    // to-do: add a timeout to clear data in `PASTE_OBSERVER_INFO`.
+    // The destination copy stays until the transfer finishes or fails.
+    // Removing it here left the folder empty when the peer rejected the list.
     std::fs::remove_file(&task_info.source_path).ok();
-    std::fs::remove_file(&task_info.target_path).ok();
     let data = ClipboardFile::FormatDataRequest {
         requested_format_id: task_info.file_descriptor_id,
     };

@@ -1,6 +1,6 @@
 use super::pasteboard_context::PasteObserverInfo;
 use fsevent::{self, StreamFlags};
-use hbb_common::{bail, log, ResultType};
+use hbb_common::{log, ResultType};
 use std::{
     sync::{
         mpsc::{channel, Receiver, RecvTimeoutError, Sender},
@@ -54,10 +54,6 @@ impl PasteObserver {
     }
 
     pub fn init(&mut self, cb_pasted: fn(&PasteObserverInfo) -> ()) -> ResultType<()> {
-        let Some(home_dir) = dirs::home_dir() else {
-            bail!("No home dir is set, do not observe.");
-        };
-
         let (tx_observer, rx_observer) = channel::<fsevent::Event>();
         let handle_observer = Self::init_thread_observer(
             self.exit.clone(),
@@ -67,11 +63,7 @@ impl PasteObserver {
         );
         self.handle_observer_thread = Some(handle_observer);
         let (tx_control, rx_control) = channel::<FseventControl>();
-        let handle_fsevent = Self::init_thread_fsevent(
-            home_dir.to_string_lossy().to_string(),
-            tx_observer,
-            rx_control,
-        );
+        let handle_fsevent = Self::init_thread_fsevent(tx_observer, rx_control);
         self.tx_handle_fsevent_thread = Some(FseventThreadInfo {
             tx: tx_control,
             handle: handle_fsevent,
@@ -127,26 +119,38 @@ impl PasteObserver {
         })
     }
 
-    fn new_fsevent(home_dir: String, tx_observer: Sender<fsevent::Event>) -> fsevent::FsEvent {
-        let mut evt = fsevent::FsEvent::new(vec![home_dir.to_string()]);
-        evt.observe_async(tx_observer).ok();
-        evt
+    // Finder does not tell the data provider where it wrote the file URL.
+    // FSEvents on "/" sees that create on any local volume. The stream is
+    // started only after a paste is offered and stops on timeout.
+    fn open_observer(tx_observer: Sender<fsevent::Event>) -> Option<fsevent::FsEvent> {
+        let mut root = fsevent::FsEvent::new(vec!["/".to_string()]);
+        if root.observe_async(tx_observer.clone()).is_ok() {
+            log::debug!("fsevent observe dir: /");
+            return Some(root);
+        }
+        log::error!("failed to watch / for clipboard paste, falling back to the home directory");
+        let home = dirs::home_dir()?;
+        let home = home.to_string_lossy().into_owned();
+        let mut home_evt = fsevent::FsEvent::new(vec![home.clone()]);
+        if home_evt.observe_async(tx_observer).is_err() {
+            log::error!("failed to watch the home directory for clipboard paste");
+            return None;
+        }
+        log::debug!("fsevent observe dir: {}", home);
+        Some(home_evt)
     }
 
     fn init_thread_fsevent(
-        home_dir: String,
         tx_observer: Sender<fsevent::Event>,
         rx_control: Receiver<FseventControl>,
     ) -> thread::JoinHandle<()> {
-        log::debug!("fsevent observe dir: {}", &home_dir);
         thread::spawn(move || {
             let mut fsevent = None;
             loop {
                 match rx_control.recv_timeout(Self::OBSERVE_TIMEOUT) {
                     Ok(FseventControl::Start) => {
                         if fsevent.is_none() {
-                            fsevent =
-                                Some(Self::new_fsevent(home_dir.clone(), tx_observer.clone()));
+                            fsevent = Self::open_observer(tx_observer.clone());
                         }
                     }
                     Ok(FseventControl::Stop) | Err(RecvTimeoutError::Timeout) => {
