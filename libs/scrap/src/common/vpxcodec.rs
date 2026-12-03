@@ -50,6 +50,8 @@ pub struct VpxEncoder {
     id: VpxVideoCodecId,
     i444: bool,
     yuvfmt: EncodeYuvFormat,
+    // 30 keeps the historical 1ms frame duration. Higher rates retune it.
+    target_fps: u32,
 }
 
 pub struct VpxDecoder {
@@ -176,6 +178,7 @@ impl EncoderApi for VpxEncoder {
                     id: config.codec,
                     i444,
                     yuvfmt: Self::get_yuvfmt(config.width, config.height, i444),
+                    target_fps: 30,
                 })
             }
             _ => Err(anyhow!("encoder type mismatch")),
@@ -239,6 +242,18 @@ impl EncoderApi for VpxEncoder {
     }
 
     fn disable(&self) {}
+
+    fn configured_fps(&self) -> u32 {
+        self.target_fps
+    }
+
+    fn set_target_fps(&mut self, fps: u32) -> ResultType<()> {
+        // Duration is read on the next encode. The drop threshold stays at the
+        // value set in `new`: it is the encoder's own reaction to a full
+        // buffer, and the capture loop already paces the stream.
+        self.target_fps = fps.clamp(1, 120);
+        Ok(())
+    }
 }
 
 impl VpxEncoder {
@@ -267,7 +282,7 @@ impl VpxEncoder {
             &mut self.ctx,
             &image,
             pts as _,
-            1, // Duration
+            crate::codec::software_frame_duration(self.target_fps) as _,
             0, // Flags
             VPX_DL_REALTIME as _,
         ));

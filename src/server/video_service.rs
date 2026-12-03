@@ -177,6 +177,9 @@ struct VideoFrameController {
     display_idx: usize,
     cur: Instant,
     send_conn_ids: HashSet<i32>,
+    // One runtime for the life of the capture thread. Building one per frame
+    // (the old `#[tokio::main]`) spends a noticeable slice of an 8 ms budget.
+    runtime: Option<hbb_common::tokio::runtime::Runtime>,
 }
 
 impl VideoFrameController {
@@ -185,6 +188,7 @@ impl VideoFrameController {
             display_idx,
             cur: Instant::now(),
             send_conn_ids: HashSet::new(),
+            runtime: None,
         }
     }
 
@@ -203,11 +207,26 @@ impl VideoFrameController {
         }
     }
 
-    #[tokio::main(flavor = "current_thread")]
-    async fn try_wait_next(&mut self, fetched_conn_ids: &mut HashSet<i32>, timeout_millis: u64) {
+    fn try_wait_next(&mut self, fetched_conn_ids: &mut HashSet<i32>, timeout_millis: u64) {
         if self.send_conn_ids.is_empty() {
             return;
         }
+
+        if self.runtime.is_none() {
+            match hbb_common::tokio::runtime::Builder::new_current_thread()
+                .enable_time()
+                .build()
+            {
+                Ok(runtime) => self.runtime = Some(runtime),
+                Err(err) => {
+                    log::error!("frame wait runtime: {err}");
+                    return;
+                }
+            }
+        }
+        let Some(runtime) = self.runtime.as_ref() else {
+            return;
+        };
 
         let timeout_dur = Duration::from_millis(timeout_millis as u64);
         let receiver = {
@@ -222,30 +241,32 @@ impl VideoFrameController {
                 }
             }
         };
-        let mut receiver_guard = receiver.lock().await;
-        match tokio::time::timeout(timeout_dur, receiver_guard.recv()).await {
-            Err(_) => {
-                // break if timeout
-                // log::error!("blocking wait frame receiving timeout {}", timeout_millis);
-            }
-            Ok(Some((id, instant))) => {
-                if let Some(tm) = instant {
-                    log::trace!("Channel recv latency: {}", tm.elapsed().as_secs_f32());
+        runtime.block_on(async {
+            let mut receiver_guard = receiver.lock().await;
+            match hbb_common::tokio::time::timeout(timeout_dur, receiver_guard.recv()).await {
+                Err(_) => {
+                    // break if timeout
+                    // log::error!("blocking wait frame receiving timeout {}", timeout_millis);
                 }
-                fetched_conn_ids.insert(id);
-            }
-            Ok(None) => {
-                // this branch would never be reached
-            }
-        }
-        while !receiver_guard.is_empty() {
-            if let Some((id, instant)) = receiver_guard.recv().await {
-                if let Some(tm) = instant {
-                    log::trace!("Channel recv latency: {}", tm.elapsed().as_secs_f32());
+                Ok(Some((id, instant))) => {
+                    if let Some(tm) = instant {
+                        log::trace!("Channel recv latency: {}", tm.elapsed().as_secs_f32());
+                    }
+                    fetched_conn_ids.insert(id);
                 }
-                fetched_conn_ids.insert(id);
+                Ok(None) => {
+                    // this branch would never be reached
+                }
             }
-        }
+            while !receiver_guard.is_empty() {
+                if let Some((id, instant)) = receiver_guard.recv().await {
+                    if let Some(tm) = instant {
+                        log::trace!("Channel recv latency: {}", tm.elapsed().as_secs_f32());
+                    }
+                    fetched_conn_ids.insert(id);
+                }
+            }
+        });
     }
 }
 
@@ -1113,6 +1134,11 @@ fn get_encoder_config(
     Encoder::update(scrap::codec::EncodingUpdate::Check);
     // https://www.wowza.com/community/t/the-correct-keyframe-interval-in-obs-studio/95162
     let keyframe_interval = if record { Some(240) } else { None };
+    // Viewer's chosen rate (custom fps, or the default 30). Not the momentary
+    // QoS rate: that moves on every delay sample, and the hardware frame rate
+    // can only be set by reopening the encoder.
+    #[cfg(any(feature = "hwcodec", feature = "vram"))]
+    let fps = VIDEO_QOS.lock().unwrap().user_fps_limit() as i32;
     let negotiated_codec = Encoder::negotiated_codec();
     match negotiated_codec {
         CodecFormat::H264 | CodecFormat::H265 => {
@@ -1125,6 +1151,7 @@ fn get_encoder_config(
                     quality,
                     feature,
                     keyframe_interval,
+                    fps,
                 });
             }
             #[cfg(feature = "hwcodec")]
@@ -1136,6 +1163,7 @@ fn get_encoder_config(
                     height: c.height,
                     quality,
                     keyframe_interval,
+                    fps,
                 });
             }
             EncoderCfg::VPX(VpxEncoderConfig {
@@ -1489,6 +1517,22 @@ fn check_qos(
     if client_record != video_qos.record() {
         log::info!("switch due to record changed");
         bail!("SWITCH");
+    }
+    let configured = encoder.configured_fps();
+    if encoder.is_hardware() {
+        let fps_limit = video_qos.user_fps_limit();
+        if configured != 0 && configured != fps_limit {
+            log::info!("switch encoder fps {configured} -> {fps_limit}");
+            bail!("SWITCH");
+        }
+    } else {
+        // libvpx / libaom read the duration on each encode, so this follows the
+        // rate the capture loop is sleeping for. At 30 and below the duration
+        // stays 1 tick, which is the existing behavior.
+        let capture_fps = video_qos.fps();
+        if configured != 0 && configured != capture_fps && (capture_fps > 30 || configured > 30) {
+            allow_err!(encoder.set_target_fps(capture_fps));
+        }
     }
     if second_instant.elapsed() > Duration::from_secs(1) {
         *second_instant = Instant::now();

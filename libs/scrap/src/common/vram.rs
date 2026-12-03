@@ -45,6 +45,8 @@ pub struct VRamEncoderConfig {
     pub quality: f32,
     pub feature: FeatureContext,
     pub keyframe_interval: Option<usize>,
+    /// See [`crate::hwcodec::HwRamEncoderConfig::fps`].
+    pub fps: i32,
 }
 
 pub struct VRamEncoder {
@@ -52,6 +54,7 @@ pub struct VRamEncoder {
     pub format: DataFormat,
     ctx: EncodeContext,
     bitrate: u32,
+    fps: i32,
 }
 
 impl EncoderApi for VRamEncoder {
@@ -68,6 +71,7 @@ impl EncoderApi for VRamEncoder {
                     config.quality,
                 );
                 let gop = config.keyframe_interval.unwrap_or(MAX_GOP as _) as i32;
+                let fps = if config.fps > 0 { config.fps } else { 30 };
                 let ctx = EncodeContext {
                     f: config.feature.clone(),
                     d: DynamicContext {
@@ -75,7 +79,7 @@ impl EncoderApi for VRamEncoder {
                         width: config.width as _,
                         height: config.height as _,
                         kbitrate: bitrate as _,
-                        framerate: 30,
+                        framerate: fps,
                         gop,
                     },
                 };
@@ -85,6 +89,7 @@ impl EncoderApi for VRamEncoder {
                         ctx,
                         format: config.feature.data_format,
                         bitrate,
+                        fps,
                     }),
                     Err(_) => Err(anyhow!(format!("Failed to create encoder"))),
                 }
@@ -196,6 +201,10 @@ impl EncoderApi for VRamEncoder {
 
     fn disable(&self) {
         HwCodecConfig::clear(true, true);
+    }
+
+    fn configured_fps(&self) -> u32 {
+        self.fps.max(1) as u32
     }
 }
 
