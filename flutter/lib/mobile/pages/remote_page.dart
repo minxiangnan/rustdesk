@@ -793,9 +793,24 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
   }
 
   List<TTextMenu> _getMobileActionMenus() {
-    if (gFFI.ffiModel.pi.platform != kPeerPlatformAndroid ||
-        !gFFI.ffiModel.keyboard) {
+    if (!gFFI.ffiModel.keyboard) {
       return [];
+    }
+    final volumeMenus = [
+      TTextMenu(
+        child: Text(translate('Volume up')),
+        onPressed: () => gFFI.inputModel.onMobileVolumeUp(),
+      ),
+      TTextMenu(
+        child: Text(translate('Volume down')),
+        onPressed: () => gFFI.inputModel.onMobileVolumeDown(),
+      ),
+    ];
+    // A desktop peer has no Back, Home, Apps, or Power, but it does handle the
+    // volume keys. The whole menu used to be hidden for it, so there was no
+    // way to send them from a phone.
+    if (gFFI.ffiModel.pi.platform != kPeerPlatformAndroid) {
+      return volumeMenus;
     }
     final enabled = versionCmp(gFFI.ffiModel.pi.version, '1.2.7') >= 0;
     if (!enabled) return [];
@@ -812,14 +827,7 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
         child: Text(translate('Apps')),
         onPressed: () => gFFI.inputModel.onMobileApps(),
       ),
-      TTextMenu(
-        child: Text(translate('Volume up')),
-        onPressed: () => gFFI.inputModel.onMobileVolumeUp(),
-      ),
-      TTextMenu(
-        child: Text(translate('Volume down')),
-        onPressed: () => gFFI.inputModel.onMobileVolumeDown(),
-      ),
+      ...volumeMenus,
       TTextMenu(
         child: Text(translate('Power')),
         onPressed: () => gFFI.inputModel.onMobilePower(),
