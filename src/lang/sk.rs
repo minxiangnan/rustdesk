@@ -833,5 +833,9 @@ pub static ref T: std::collections::HashMap<&'static str, &'static str> =
         ("Keyboard mode", "Režim klávesnice"),
         ("Enable Unicode input", "Povoliť vstup Unicode"),
         ("unicode-input-tip", "Zachytávať text Unicode odosielaný nástrojmi, ako je KeePassXC Auto-Type. Vyžaduje sa zdroj vstupu 1."),
+        ("Receiving copied files", ""),
+        ("Copied files are ready to paste", ""),
+        ("Receiving copied files was canceled", ""),
+        ("Failed to receive copied files", ""),
     ].iter().cloned().collect();
 }

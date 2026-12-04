@@ -22,6 +22,15 @@ use std::{
 
 const RECV_RETRY_TIMES: usize = 3;
 
+// Counts the tasks started. A watcher that looks once a second tells a new
+// task from the last one by it, also when the new one finished between looks.
+static TASK_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// How many paste tasks have been started in this process.
+pub fn paste_task_seq() -> u64 {
+    TASK_SEQ.load(std::sync::atomic::Ordering::SeqCst)
+}
+
 const DOWNLOAD_EXTENSION: &str = "rddownload";
 const RECEIVE_WAIT_TIMEOUT: Duration = Duration::from_millis(5_000);
 
@@ -129,6 +138,7 @@ impl PasteTask {
             return false;
         }
         let total_size = files.iter().map(|f| f.size).sum();
+        TASK_SEQ.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         let mut task_handle = PasteTaskHandle {
             progress: PasteTaskProgress {
                 list_index: -1,
@@ -519,7 +529,16 @@ impl PasteTaskHandle {
     }
 
     fn progress_percent(&self) -> ProgressPercent {
-        let percent = self.progress.current_size as f64 / self.progress.total_size as f64;
+        // A list of nothing but folders and empty files has no bytes to count.
+        let percent = if self.progress.total_size == 0 {
+            if self.progress.list_index >= self.files.len() as i32 {
+                1.0
+            } else {
+                0.0
+            }
+        } else {
+            self.progress.current_size as f64 / self.progress.total_size as f64
+        };
         ProgressPercent {
             percent,
             is_canceled: self.progress.is_canceled,

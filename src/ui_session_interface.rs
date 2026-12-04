@@ -1741,6 +1741,10 @@ pub trait InvokeUiSession: Send + Sync + Clone + 'static + Sized + Default {
         is_identical: bool,
     );
     fn update_block_input_state(&self, on: bool);
+    /// Files copied on the peer are being received for a paste on this side.
+    /// `state` is "running", "done", "failed" or "canceled". Only the Flutter
+    /// UI shows it.
+    fn file_paste_progress(&self, _state: &str, _percent: i32) {}
     fn job_progress(&self, id: i32, file_num: i32, speed: f64, finished_size: f64);
     fn adapt_size(&self);
     fn on_rgba(&self, display: usize, rgba: &mut scrap::ImageRgb);

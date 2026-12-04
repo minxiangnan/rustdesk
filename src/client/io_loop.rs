@@ -104,6 +104,9 @@ pub struct Remote<T: InvokeUiSession> {
     sent_close_reason: bool,
     cursor_dedupe: CursorDedupe,
     trusted_device: crate::trusted_devices::client::Session,
+    // The paste task last looked at: its number, state, and percent.
+    #[cfg(all(target_os = "macos", feature = "unix-file-copy-paste"))]
+    file_paste_seen: Option<(u64, &'static str, i32)>,
 }
 
 #[derive(Default)]
@@ -158,6 +161,8 @@ impl<T: InvokeUiSession> Remote<T> {
             sent_close_reason: false,
             cursor_dedupe: Default::default(),
             trusted_device: Default::default(),
+            #[cfg(all(target_os = "macos", feature = "unix-file-copy-paste"))]
+            file_paste_seen: None,
         }
     }
 
@@ -349,6 +354,8 @@ impl<T: InvokeUiSession> Remote<T> {
                             }
                         }
                         _ = status_timer.tick() => {
+                            #[cfg(all(target_os = "macos", feature = "unix-file-copy-paste"))]
+                            self.report_file_paste_progress();
                             if self.handler.is_restarting_remote_device()
                                 && last_recv_time.elapsed() >= RESTART_REMOTE_DEVICE_NO_DATA_TIMEOUT
                             {
@@ -2794,6 +2801,34 @@ impl<T: InvokeUiSession> Remote<T> {
             _ => {}
         }
         true
+    }
+
+    /// Tells the UI how far the files copied on the peer have come. Called
+    /// once a second. The paste task belongs to the process, not to this
+    /// session, so a task that was already over when this session first looked
+    /// is not reported: it is some earlier copy.
+    #[cfg(all(target_os = "macos", feature = "unix-file-copy-paste"))]
+    fn report_file_paste_progress(&mut self) {
+        let Some(progress) = ContextSend::progress_percent() else {
+            return;
+        };
+        let seq = clipboard::platform::unix::macos::paste_task_seq();
+        let percent = (progress.percent * 100.0).clamp(0.0, 100.0) as i32;
+        let state = if progress.is_canceled {
+            "canceled"
+        } else if progress.is_failed {
+            "failed"
+        } else if progress.percent >= 1.0 {
+            "done"
+        } else {
+            "running"
+        };
+        let now = (seq, state, percent);
+        let before = self.file_paste_seen.replace(now);
+        if before == Some(now) || (before.is_none() && state != "running") {
+            return;
+        }
+        self.handler.file_paste_progress(state, percent);
     }
 
     #[cfg(all(target_os = "windows", not(feature = "flutter")))]

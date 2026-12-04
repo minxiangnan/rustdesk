@@ -558,6 +558,68 @@ class IOSDraggableState extends State<IOSDraggable> {
   }
 }
 
+/// Shows files copied on the peer arriving for a paste on this side. It sits
+/// inside an [IgnorePointer]: it never takes a click, a scroll, or a key from
+/// the remote session under it.
+class FilePasteProgress extends StatelessWidget {
+  final FFI ffi;
+  const FilePasteProgress(this.ffi, {Key? key}) : super(key: key);
+
+  @override
+  Widget build(BuildContext context) => Obx(() {
+        final state = ffi.filePasteState.value;
+        if (state.isEmpty) {
+          return const SizedBox.shrink();
+        }
+        final percent = ffi.filePastePercent.value.clamp(0, 100).toInt();
+        final running = state == 'running';
+        String text;
+        if (running) {
+          text = '${translate('Receiving copied files')} $percent%';
+        } else if (state == 'done') {
+          text = translate('Copied files are ready to paste');
+        } else if (state == 'canceled') {
+          text = translate('Receiving copied files was canceled');
+        } else {
+          text = translate('Failed to receive copied files');
+        }
+        return IgnorePointer(
+          child: Container(
+            width: 240,
+            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+            decoration: BoxDecoration(
+              color: Colors.black.withAlpha(165),
+              borderRadius: BorderRadius.circular(6),
+            ),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(
+                  text,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: const TextStyle(color: Colors.white, fontSize: 12),
+                ),
+                if (running) const SizedBox(height: 6),
+                if (running)
+                  ClipRRect(
+                    borderRadius: BorderRadius.circular(2),
+                    child: LinearProgressIndicator(
+                      value: percent / 100.0,
+                      minHeight: 4,
+                      backgroundColor: Colors.white24,
+                      valueColor: const AlwaysStoppedAnimation<Color>(
+                          Colors.lightBlueAccent),
+                    ),
+                  ),
+              ],
+            ),
+          ),
+        );
+      });
+}
+
 class QualityMonitor extends StatelessWidget {
   final QualityMonitorModel qualityMonitorModel;
   QualityMonitor(this.qualityMonitorModel);

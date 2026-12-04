@@ -833,5 +833,9 @@ pub static ref T: std::collections::HashMap<&'static str, &'static str> =
         ("Keyboard mode", "键盘模式"),
         ("Enable Unicode input", "启用 Unicode 输入"),
         ("unicode-input-tip", "捕获 KeePassXC 自动输入等工具发送的 Unicode 文本。需要使用输入源 1。"),
+        ("Receiving copied files", "正在接收复制的文件"),
+        ("Copied files are ready to paste", "文件已就绪，可以粘贴"),
+        ("Receiving copied files was canceled", "已取消接收复制的文件"),
+        ("Failed to receive copied files", "接收复制的文件失败"),
     ].iter().cloned().collect();
 }

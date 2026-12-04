@@ -850,6 +850,14 @@ impl InvokeUiSession for FlutterHandler {
         );
     }
 
+    fn file_paste_progress(&self, state: &str, percent: i32) {
+        self.push_event(
+            "file_paste_progress",
+            &[("state", state), ("percent", &percent.to_string())],
+            &[],
+        );
+    }
+
     fn job_progress(&self, id: i32, file_num: i32, speed: f64, finished_size: f64) {
         self.push_event(
             "job_progress",
