@@ -1400,6 +1400,16 @@ impl RendezvousMediator {
     }
 
     async fn handle_uuid_mismatch(&mut self, socket: Sink<'_>) -> ResultType<()> {
+        if self.lan_hbbs.is_some() {
+            // This server was adopted from a broadcast answer on the LAN and has proved
+            // nothing about being the configured one. Its word is not enough to throw away
+            // this device's id, which the account binding and every address book entry use.
+            log::warn!(
+                "ignoring UUID_MISMATCH from LAN rendezvous server for {}",
+                self.host
+            );
+            return Ok(());
+        }
         {
             let mut solving = SOLVING_PK_MISMATCH.lock().await;
             if solving.is_empty() || *solving == self.host {

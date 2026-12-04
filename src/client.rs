@@ -4887,7 +4887,15 @@ async fn send_login(
     peer: &mut Stream,
 ) -> ResultType<()> {
     let peer_id = lc.read().unwrap().id.clone();
-    let account_trust_token = crate::account_trust::fetch_token(&peer_id).await;
+    // A trust token lets its holder in without a password for the next minute. It is only
+    // asked for, and only sent, on a connection encrypted to the peer key the rendezvous
+    // server signed. On any other connection the far end is whoever answered, and it could
+    // take the token to the real device.
+    let account_trust_token = if peer.is_secured() {
+        crate::account_trust::fetch_token(&peer_id).await
+    } else {
+        String::new()
+    };
     lc.write().unwrap().account_trust_token = account_trust_token;
     let msg_out = lc
         .read()
@@ -4960,9 +4968,9 @@ async fn send_switch_login_request(
     msg_out.set_switch_sides_response(SwitchSidesResponse {
         uuid: Bytes::from(uuid.as_bytes().to_vec()),
         lr: hbb_common::protobuf::MessageField::some({
-            let peer_id = lc.read().unwrap().id.clone();
-            let account_trust_token = crate::account_trust::fetch_token(&peer_id).await;
-            lc.write().unwrap().account_trust_token = account_trust_token;
+            // Switching sides is authorized by the uuid above, not by account trust, so no
+            // trust token is requested or carried here.
+            lc.write().unwrap().account_trust_token = String::new();
             lc.read()
                 .unwrap()
                 .create_login_msg("".to_owned(), "".to_owned(), vec![])

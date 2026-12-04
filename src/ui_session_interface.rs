@@ -1977,7 +1977,14 @@ pub async fn io_loop<T: InvokeUiSession>(handler: Session<T>, round: u32) {
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     let (sender, mut receiver) = mpsc::unbounded_channel::<Data>();
     *handler.sender.write().unwrap() = Some(sender.clone());
-    let token = LocalConfig::get_option("access_token");
+    // The account token is not sent to the rendezvous server. It is the credential for
+    // same-account trust: whoever holds it can ask the API server for a trust token and connect
+    // to this account's other devices without a password. The open-source hbbs has no use for it
+    // and offers no key exchange, so sending it had two effects. Every connection by id from a
+    // signed-in device waited out the exchange and then failed with "Failed to secure tcp". And
+    // the token went, unencrypted, to whatever answered as the rendezvous server, the LAN
+    // fallback's first responder included. It now only goes to the API server.
+    let token = String::new();
     let key = crate::get_key(false).await;
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     if handler.is_port_forward() {

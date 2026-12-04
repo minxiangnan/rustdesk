@@ -225,17 +225,52 @@ fn api_url(path: &str) -> Option<String> {
         Config::get_option("custom-rendezvous-server"),
     );
     if base.is_empty() {
-        None
-    } else {
-        Some(format!("{base}/api/{path}"))
+        return None;
+    }
+    if !transport_is_trusted(&base) {
+        log::warn!("same-account trust is off: the API server must be reached over https");
+        return None;
+    }
+    Some(format!("{base}/api/{path}"))
+}
+
+/// The account token goes out on this URL and the answer decides whether a
+/// connection gets in without a password, so the transport has to be one a
+/// machine on the path cannot read or rewrite. That is https. Plain http is
+/// accepted only for a literal loopback or private address, which is how a
+/// server on the same machine or the same LAN is reached. With no API server
+/// set, the client derives `http://<id-server>:21114`; for a public name that
+/// is refused here and trust stays off until an https API server is set.
+fn transport_is_trusted(base: &str) -> bool {
+    if base.starts_with("https://") {
+        return true;
+    }
+    let Some(rest) = base.strip_prefix("http://") else {
+        return false;
+    };
+    let authority = rest.split('/').next().unwrap_or("");
+    let host = match authority.strip_prefix('[') {
+        Some(v6) => v6.split(']').next().unwrap_or(""),
+        None => authority
+            .rsplit_once(':')
+            .map(|(host, _port)| host)
+            .unwrap_or(authority),
+    };
+    match host.parse::<std::net::IpAddr>() {
+        Ok(std::net::IpAddr::V4(ip)) => ip.is_loopback() || ip.is_private(),
+        Ok(std::net::IpAddr::V6(ip)) => ip.is_loopback(),
+        Err(_) => host.eq_ignore_ascii_case("localhost"),
     }
 }
 
+/// Straight to the API server and nowhere else. The general helper retries a
+/// failed request through the rendezvous server's raw TCP proxy, which would
+/// carry the Authorization header over a connection that may not be encrypted.
 async fn post_json(url: &str, body: String, access: &str) -> Option<(u16, String)> {
     let header = format!("Authorization: Bearer {access}");
     match hbb_common::tokio::time::timeout(
         Duration::from_secs(3),
-        crate::common::post_request_with_status(url.to_owned(), body, &header),
+        crate::common::post_request_http(url, &body, &header),
     )
     .await
     {
