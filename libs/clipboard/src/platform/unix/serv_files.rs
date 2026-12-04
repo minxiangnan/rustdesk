@@ -115,6 +115,14 @@ impl ClipFiles {
             .map(|s| PathBuf::from(s))
             .collect::<Vec<_>>();
         self.file_list = construct_file_list(&clipboard_paths)?;
+        if self.file_list.is_empty() {
+            // Symbolic links are left out of the list. A selection of nothing but
+            // links must not be announced: the peer would show Paste, and pasting
+            // would produce nothing, with no message on either side.
+            return Err(CliprdrError::InvalidRequest {
+                description: "no file to copy: the selection only has symbolic links".to_string(),
+            });
+        }
         self.first_file_index = self
             .file_list
             .iter()

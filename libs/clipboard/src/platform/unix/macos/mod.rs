@@ -3,7 +3,9 @@ mod paste_observer;
 mod paste_task;
 pub mod pasteboard_context;
 
-pub use pasteboard_context::has_rustdesk_file_url_owner;
+pub use pasteboard_context::{
+    has_rustdesk_downloaded_files, has_rustdesk_file_url_owner, is_downloaded_file_url,
+};
 
 pub fn should_handle_msg(msg: &crate::ClipboardFile) -> bool {
     matches!(

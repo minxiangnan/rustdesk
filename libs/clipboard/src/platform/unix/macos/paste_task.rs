@@ -61,11 +61,16 @@ struct PasteTaskProgress {
     is_canceled: bool,
 }
 
+/// Called once, with the directory and the list, when every file of a task has
+/// been written. Not called for a task that failed or was cancelled.
+pub type OnPasteTaskSuccess = Box<dyn FnOnce(&Path, &[FileDescription]) + Send>;
+
 struct PasteTaskHandle {
     progress: PasteTaskProgress,
     target_dir: PathBuf,
     files: Vec<FileDescription>,
     placeholder_path: Option<PathBuf>,
+    on_success: Option<OnPasteTaskSuccess>,
 }
 
 pub struct PasteTask {
@@ -104,6 +109,16 @@ impl PasteTask {
         files: Vec<FileDescription>,
         placeholder_path: Option<PathBuf>,
     ) -> bool {
+        self.start_with(target_dir, files, placeholder_path, None)
+    }
+
+    pub fn start_with(
+        &mut self,
+        target_dir: PathBuf,
+        files: Vec<FileDescription>,
+        placeholder_path: Option<PathBuf>,
+        on_success: Option<OnPasteTaskSuccess>,
+    ) -> bool {
         let mut task_lock = self.handle.lock().unwrap();
         if task_lock
             .as_ref()
@@ -133,6 +148,7 @@ impl PasteTask {
             target_dir,
             files,
             placeholder_path,
+            on_success,
         };
         // Path validation and creation are not atomic. Local filesystem changes can
         // invalidate checked paths, and entries created before an error are not rolled back.
@@ -305,8 +321,12 @@ impl PasteTaskHandle {
                         if file_desc.size == 0 {
                             let path = Self::join_file_path(&self.target_dir, &file_desc.name)?;
                             if let Some(path) = Self::get_new_filename(path, file_desc) {
-                                let f = create_new_file(&path)
-                                    .map_err(|err| CliprdrError::FileError { path, err })?;
+                                let f = create_new_file(&path).map_err(|err| {
+                                    CliprdrError::FileError {
+                                        path: path.clone(),
+                                        err,
+                                    }
+                                })?;
                                 Self::set_file_metadata(&f, file_desc);
                                 Self::apply_mode(Path::new(&path), file_desc.perm);
                             }
@@ -323,7 +343,10 @@ impl PasteTaskHandle {
                             path: path.to_string_lossy().to_string(),
                             err,
                         })?;
-                        Self::apply_mode(&path, file_desc.perm);
+                        // A directory keeps the mode it was created with. It comes before
+                        // its children in the list, so the source's mode on a read-only
+                        // directory made every write into it fail, and on a directory that
+                        // already existed it changed the user's own permissions.
                     }
                     FileType::Symlink => {
                         // to-do: handle symlink
@@ -540,6 +563,9 @@ impl PasteTaskHandle {
             return;
         }
         self.remove_placeholder();
+        if let Some(on_success) = self.on_success.take() {
+            on_success(&self.target_dir, &self.files);
+        }
     }
 
     fn on_error(&mut self, error: CliprdrError) {
@@ -561,11 +587,13 @@ impl PasteTaskHandle {
     }
 
     fn apply_mode(path: &Path, perm: u16) {
-        if perm == 0 {
+        // Permission bits only: the field also carries setuid, setgid, and sticky.
+        let mode = u32::from(perm) & 0o777;
+        if mode == 0 {
             return;
         }
         use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(u32::from(perm))).ok();
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).ok();
     }
 
     fn on_done(&mut self) -> Result<(), CliprdrError> {
@@ -779,7 +807,54 @@ mod tests {
             target_dir,
             files,
             placeholder_path: None,
+            on_success: None,
         }
+    }
+
+    #[test]
+    fn success_callback_runs_once_and_only_for_a_complete_transfer() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let (_temp, target, _) = test_directories();
+        let data = b"payload";
+        let calls = Arc::new(AtomicUsize::new(0));
+        let seen = calls.clone();
+        let mut task = paste_task_handle(
+            target.clone(),
+            vec![file_description("报告 final.txt", FileType::File, data.len() as u64)],
+        );
+        task.on_success = Some(Box::new(move |dir, files| {
+            assert!(dir.join(&files[0].name).exists());
+            seen.fetch_add(1, Ordering::SeqCst);
+        }));
+        task.update_next(0).unwrap();
+        task.handle_file_contents_response(FileContentsResponse {
+            conn_id: 0,
+            msg_flags: 1,
+            stream_id: 0,
+            requested_data: data.to_vec(),
+        })
+        .unwrap();
+        task.on_finished();
+        task.on_finished();
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert_eq!(std::fs::read(target.join("报告 final.txt")).unwrap(), data);
+
+        let failed_calls = Arc::new(AtomicUsize::new(0));
+        let seen = failed_calls.clone();
+        let mut failed = paste_task_handle(
+            target,
+            vec![file_description("b.txt", FileType::File, 8)],
+        );
+        failed.on_success = Some(Box::new(move |_, _| {
+            seen.fetch_add(1, Ordering::SeqCst);
+        }));
+        failed.update_next(0).unwrap();
+        failed.on_error(CliprdrError::InvalidRequest {
+            description: "peer went away".to_string(),
+        });
+        failed.on_finished();
+        assert_eq!(failed_calls.load(Ordering::SeqCst), 0);
     }
 
     #[test]
