@@ -1429,6 +1429,12 @@ class _SafetyState extends State<_Safety> with AutomaticKeepAliveClientMixin {
 
           final isApproveModeFixed = isOptionFixed(kOptionApproveMode);
           return _Card(title: 'Password', children: [
+            _OptionCheckBox(
+              context,
+              'Let devices on this account connect without a password',
+              kOptionEnableAccountTrust,
+              enabled: !locked,
+            ),
             ComboBox(
               enabled: !locked && !isApproveModeFixed,
               keys: modeKeys,

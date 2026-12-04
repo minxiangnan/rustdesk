@@ -1044,6 +1044,10 @@ Future<bool?> verificationCodeDialog(
             if (resp.access_token != null) {
               await bind.mainSetLocalOption(
                   key: 'access_token', value: resp.access_token!);
+              if (resp.user != null) {
+                await bind.mainSetLocalOption(
+                    key: 'user_info', value: jsonEncode(resp.user));
+              }
               close(true);
               return;
             }

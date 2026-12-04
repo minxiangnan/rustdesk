@@ -2870,6 +2870,7 @@ struct ConnToken {
 #[derive(Default)]
 pub struct LoginConfigHandler {
     id: String,
+    account_trust_token: String,
     pub conn_type: ConnType,
     pub is_terminal_admin: bool,
     hash: Hash,
@@ -3909,6 +3910,7 @@ impl LoginConfigHandler {
             os_login,
             hwid,
             avatar,
+            account_trust_token: self.account_trust_token.clone(),
             ..Default::default()
         };
         if self.skips_saved_password() {
@@ -4884,6 +4886,9 @@ async fn send_login(
     trust: &mut crate::trusted_devices::client::Session,
     peer: &mut Stream,
 ) -> ResultType<()> {
+    let peer_id = lc.read().unwrap().id.clone();
+    let account_trust_token = crate::account_trust::fetch_token(&peer_id).await;
+    lc.write().unwrap().account_trust_token = account_trust_token;
     let msg_out = lc
         .read()
         .unwrap()
@@ -4954,13 +4959,16 @@ async fn send_switch_login_request(
     let mut msg_out = Message::new();
     msg_out.set_switch_sides_response(SwitchSidesResponse {
         uuid: Bytes::from(uuid.as_bytes().to_vec()),
-        lr: hbb_common::protobuf::MessageField::some(
+        lr: hbb_common::protobuf::MessageField::some({
+            let peer_id = lc.read().unwrap().id.clone();
+            let account_trust_token = crate::account_trust::fetch_token(&peer_id).await;
+            lc.write().unwrap().account_trust_token = account_trust_token;
             lc.read()
                 .unwrap()
                 .create_login_msg("".to_owned(), "".to_owned(), vec![])
                 .login_request()
-                .to_owned(),
-        ),
+                .to_owned()
+        }),
         ..Default::default()
     });
     allow_err!(peer.send(&msg_out).await);

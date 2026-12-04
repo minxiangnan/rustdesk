@@ -327,6 +327,9 @@ const BLOCKED_CONFIG_OPTIONS: &[&str] = &[
     keys::OPTION_PRESET_ADDRESS_BOOK_PASSWORD,
     keys::OPTION_ENABLE_TRUSTED_DEVICES,
     keys::OPTION_TRUSTED_DEVICE_EXPIRATION,
+    crate::account_trust::OPTION_ENABLE,
+    crate::account_trust::OPTION_PUBKEY,
+    crate::account_trust::OPTION_TOKEN,
     // Deployment and address book metadata.
     keys::OPTION_PRESET_ADDRESS_BOOK_NAME,
     keys::OPTION_PRESET_ADDRESS_BOOK_TAG,

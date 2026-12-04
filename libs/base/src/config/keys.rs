@@ -90,6 +90,9 @@ pub const OPTION_ENABLE_DIRECTX_CAPTURE: &str = "enable-directx-capture";
 pub const OPTION_ENABLE_ANDROID_SOFTWARE_ENCODING_HALF_SCALE: &str =
     "enable-android-software-encoding-half-scale";
 pub const OPTION_ENABLE_TRUSTED_DEVICES: &str = "enable-trusted-devices";
+pub const OPTION_ENABLE_ACCOUNT_TRUST: &str = "enable-account-trust";
+pub const OPTION_ACCOUNT_TRUST_PUBKEY: &str = "account-trust-pubkey";
+pub const OPTION_ACCOUNT_ACCESS_TOKEN: &str = "account-access-token";
 pub const OPTION_TRUSTED_DEVICE_EXPIRATION: &str = "trusted-device-expiration-days";
 pub const OPTION_ALLOW_DRM_CAPTURE: &str = "allow-drm-capture";
 pub const OPTION_AV1_TEST: &str = "av1-test";
