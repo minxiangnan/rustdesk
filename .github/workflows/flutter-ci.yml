@@ -19,6 +19,11 @@ on:
 
 jobs:
   run-ci:
+    # flutter-build.yml has jobs that ask for contents: write. A called workflow
+    # cannot hold more than its caller, and where the repository's default token
+    # is read-only, as on a fork, the whole run is refused at startup without this.
+    permissions:
+      contents: write
     uses: ./.github/workflows/flutter-build.yml
     with:
       upload-artifact: false
