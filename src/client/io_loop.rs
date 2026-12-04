@@ -1556,6 +1556,10 @@ impl<T: InvokeUiSession> Remote<T> {
         });
         let custom_fps = self.handler.lc.read().unwrap().custom_fps.clone();
         let custom_fps = custom_fps.lock().unwrap().clone();
+        // `Some` means the viewer set a rate (the slider, or the value saved
+        // with a custom image quality). That choice is the ceiling. The
+        // estimate below must not be written back over it.
+        let manual_fps = custom_fps.is_some();
         let mut custom_fps = custom_fps.unwrap_or(30);
         if custom_fps < 5 || custom_fps > 120 {
             custom_fps = 30;
@@ -1614,7 +1618,7 @@ impl<T: InvokeUiSession> Remote<T> {
         let trendings: Vec<_> = displays.iter().map(|k| fps_trending(*k)).collect();
         let should_decrease = trendings.iter().any(|v| *v == Some(false));
         let should_increase = !should_decrease && trendings.iter().any(|v| *v == Some(true));
-        if last_auto_fps.is_none() || should_decrease || should_increase {
+        if !manual_fps && (last_auto_fps.is_none() || should_decrease || should_increase) {
             // limited_fps to ensure decoding is faster than encoding
             let mut auto_fps = limited_fps;
             if should_decrease && limited_fps < max_queue_len {
@@ -3227,7 +3231,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn manual_fps_update_allows_the_same_automatic_limit_again() {
+    async fn manual_fps_is_not_replaced_by_the_decode_estimate() {
         let (mut remote, mut peer, mut far) = remote_and_peer().await;
         let (video_sender, _video_receiver) = std::sync::mpsc::channel();
         remote.video_threads.insert(
@@ -3242,26 +3246,38 @@ mod tests {
             },
         );
 
-        for (manual_fps, expected) in [(None, 20), (Some(90), 90), (None, 20)] {
-            if let Some(fps) = manual_fps {
-                let lc = &remote.handler.lc;
-                let msg = lc.write().unwrap().set_custom_fps(fps, false);
-                remote
-                    .handle_msg_from_ui(Data::Message(msg), &mut peer)
-                    .await;
-            } else {
-                remote
-                    .fps_control(true, HashMap::from([(0, 20)]), &mut peer)
-                    .await;
-            }
-            let bytes = timeout(1000, far.next())
-                .await
-                .expect("FPS update was not sent")
-                .unwrap()
-                .unwrap();
-            let msg = Message::parse_from_bytes(&bytes).unwrap();
-            assert_eq!(msg.misc().option().custom_fps, expected);
-        }
+        remote
+            .fps_control(true, HashMap::from([(0, 20)]), &mut peer)
+            .await;
+        let bytes = timeout(1000, far.next())
+            .await
+            .expect("FPS update was not sent")
+            .unwrap()
+            .unwrap();
+        let msg = Message::parse_from_bytes(&bytes).unwrap();
+        assert_eq!(msg.misc().option().custom_fps, 20);
+
+        let lc = &remote.handler.lc;
+        let msg = lc.write().unwrap().set_custom_fps(90, false);
+        remote
+            .handle_msg_from_ui(Data::Message(msg), &mut peer)
+            .await;
+        let bytes = timeout(1000, far.next())
+            .await
+            .expect("manual FPS update was not sent")
+            .unwrap()
+            .unwrap();
+        let msg = Message::parse_from_bytes(&bytes).unwrap();
+        assert_eq!(msg.misc().option().custom_fps, 90);
+
+        remote
+            .fps_control(true, HashMap::from([(0, 20)]), &mut peer)
+            .await;
+        let replaced = timeout(200, far.next()).await;
+        assert!(
+            replaced.is_err(),
+            "automatic fps replaced the manual choice"
+        );
     }
 }
 

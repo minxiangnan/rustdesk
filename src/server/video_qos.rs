@@ -432,6 +432,19 @@ impl VideoQoS {
         }
     }
 
+    /// The rate the viewer asked for. `auto_adjust_fps` is the client's decode
+    /// backpressure and is applied later, inside `fps_cap`, as a ceiling on the
+    /// running rate. Hardware encoders are opened from this value so that
+    /// backpressure does not reopen them.
+    pub fn user_fps_limit(&self) -> u32 {
+        self.users
+            .values()
+            .map(|u| u.custom_fps.unwrap_or(FPS))
+            .min()
+            .unwrap_or(FPS)
+            .clamp(MIN_FPS, MAX_FPS)
+    }
+
     pub fn user_image_quality(&mut self, id: i32, image_quality: i32) {
         let convert_quality = |q: i32| -> Quality {
             if q == ImageQuality::Balanced.value() {
@@ -913,6 +926,16 @@ mod tests {
             delay.add_delay(sample);
         }
         assert_eq!(delay.delay_history.len(), HISTORY_DELAY_LEN);
+    }
+
+    #[test]
+    fn user_fps_limit_keeps_the_request_apart_from_decode_backpressure() {
+        let mut qos = stable_qos();
+        assert_eq!(qos.user_fps_limit(), FPS);
+        qos.user_custom_fps(1, 120);
+        assert_eq!(qos.user_fps_limit(), 120);
+        qos.user_auto_adjust_fps(1, 15);
+        assert_eq!(qos.user_fps_limit(), 120);
     }
 
     #[test]

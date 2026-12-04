@@ -50,6 +50,10 @@ pub struct HwRamEncoderConfig {
     pub height: usize,
     pub quality: f32,
     pub keyframe_interval: Option<usize>,
+    /// Passed to `set_av_codec_ctx` as `AVCodecContext.framerate`. That field
+    /// is set only when the encoder is opened; `change_bit_rate` does not
+    /// touch it. `bit_rate` itself is bits per second.
+    pub fps: i32,
 }
 
 pub struct HwRamEncoder {
@@ -57,6 +61,7 @@ pub struct HwRamEncoder {
     pub format: DataFormat,
     pub pixfmt: AVPixelFormat,
     bitrate: u32, //kbs
+    fps: i32,
     config: HwRamEncoderConfig,
 }
 
@@ -72,6 +77,11 @@ impl EncoderApi for HwRamEncoder {
                     Self::bitrate(&config.name, config.width, config.height, config.quality);
                 bitrate = Self::check_bitrate_range(&config, bitrate);
                 let gop = config.keyframe_interval.unwrap_or(DEFAULT_GOP as _) as i32;
+                let fps = if config.fps > 0 {
+                    config.fps
+                } else {
+                    DEFAULT_FPS
+                };
                 let ctx = EncodeContext {
                     name: config.name.clone(),
                     mc_name: config.mc_name.clone(),
@@ -80,7 +90,7 @@ impl EncoderApi for HwRamEncoder {
                     pixfmt: DEFAULT_PIXFMT,
                     align: HW_STRIDE_ALIGN as _,
                     kbs: bitrate as i32,
-                    fps: DEFAULT_FPS,
+                    fps,
                     gop,
                     quality: DEFAULT_HW_QUALITY,
                     rc,
@@ -102,6 +112,7 @@ impl EncoderApi for HwRamEncoder {
                         format,
                         pixfmt: ctx.pixfmt,
                         bitrate,
+                        fps,
                         config,
                     }),
                     Err(_) => Err(anyhow!(format!("Failed to create encoder"))),
@@ -209,6 +220,10 @@ impl EncoderApi for HwRamEncoder {
 
     fn disable(&self) {
         HwCodecConfig::clear(false, true);
+    }
+
+    fn configured_fps(&self) -> u32 {
+        self.fps.max(1) as u32
     }
 }
 

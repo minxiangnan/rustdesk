@@ -80,6 +80,35 @@ pub trait EncoderApi {
     fn is_hardware(&self) -> bool;
 
     fn disable(&self);
+
+    /// Frame rate the encoder was opened at. `0` means this encoder does not
+    /// use it and must not be restarted when the viewer changes fps.
+    fn configured_fps(&self) -> u32 {
+        0
+    }
+
+    /// Software encoders apply this in place. Hardware encoders are reopened.
+    fn set_target_fps(&mut self, _fps: u32) -> ResultType<()> {
+        Ok(())
+    }
+}
+
+/// libvpx / libaom frame duration on a 1 kHz timebase.
+///
+/// Both codecs set the rate-control frame rate from this duration
+/// (`10_000_000 / duration_in_ticks`) and then give each frame
+/// `target_bitrate / framerate` bits. A duration of 1 tick is 1 ms, so the
+/// internal rate becomes 1000 fps and the wall-clock bitrate is only
+/// `capture_fps / 1000` of `rc_target_bitrate`. 30 fps and below keep that
+/// 1-tick duration: it is what the current quantizer tables were tuned
+/// against. Above 30 the duration is the real frame time, so the target is
+/// bits per wall-clock second at the rate the capture loop is actually running.
+pub fn software_frame_duration(fps: u32) -> u64 {
+    if fps <= 30 {
+        1
+    } else {
+        (1000 / u64::from(fps.max(1))).max(1)
+    }
 }
 
 pub struct Encoder {
@@ -1154,4 +1183,17 @@ pub fn test_av1() {
             );
         });
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::software_frame_duration;
+
+    #[test]
+    fn software_duration_is_unchanged_at_30_and_real_above_it() {
+        assert_eq!(software_frame_duration(1), 1);
+        assert_eq!(software_frame_duration(30), 1);
+        assert_eq!(software_frame_duration(60), 16);
+        assert_eq!(software_frame_duration(120), 8);
+    }
 }

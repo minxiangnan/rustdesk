@@ -54,6 +54,7 @@ pub struct AomEncoder {
     height: usize,
     i444: bool,
     yuvfmt: EncodeYuvFormat,
+    target_fps: u32,
 }
 
 // https://webrtc.googlesource.com/src/+/refs/heads/main/modules/video_coding/codecs/av1/libaom_av1_encoder.cc
@@ -228,6 +229,7 @@ impl EncoderApi for AomEncoder {
                     height: config.height as _,
                     i444,
                     yuvfmt: Self::get_yuvfmt(config.width, config.height, i444),
+                    target_fps: 30,
                 })
             }
             _ => Err(anyhow!("encoder type mismatch")),
@@ -286,6 +288,15 @@ impl EncoderApi for AomEncoder {
     }
 
     fn disable(&self) {}
+
+    fn configured_fps(&self) -> u32 {
+        self.target_fps
+    }
+
+    fn set_target_fps(&mut self, fps: u32) -> ResultType<()> {
+        self.target_fps = fps.clamp(1, 120);
+        Ok(())
+    }
 }
 
 impl AomEncoder {
@@ -310,7 +321,8 @@ impl AomEncoder {
             data.as_ptr() as _,
         ));
         let pts = webrtc::kTimeBaseDen / 1000 * ms;
-        let duration = webrtc::kTimeBaseDen / 1000;
+        let duration = crate::codec::software_frame_duration(self.target_fps) as i64
+            * (webrtc::kTimeBaseDen / 1000);
         call_aom!(aom_codec_encode(
             &mut self.ctx,
             &image,
