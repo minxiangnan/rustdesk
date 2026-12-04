@@ -6,7 +6,10 @@
 //! which remembers the token id so it can be used once. A failed or unreachable
 //! check leaves the existing password and click flow unchanged.
 
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::{
+    thread,
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
 
 use hbb_common::{
     base64::{
@@ -100,6 +103,12 @@ pub async fn fetch_token(peer_id: &str) -> String {
     if peer_id.is_empty() {
         return String::new();
     }
+    // The server also refuses a controller whose device flag is off. This
+    // device must stop asking before that round trip: login resets the server
+    // flag to on, and the push below can fail.
+    if !hbb_common::config::option2bool(OPTION_ENABLE, &Config::get_option(OPTION_ENABLE)) {
+        return String::new();
+    }
     let access = Config::get_option(OPTION_TOKEN);
     if access.is_empty() {
         return String::new();
@@ -165,16 +174,28 @@ pub async fn presented_token_authorizes(token: &str, my_id: &str, peer_id: &str)
 }
 
 pub fn spawn_push_enabled(enabled: bool) {
-    match hbb_common::tokio::runtime::Handle::try_current() {
-        Ok(handle) => {
-            handle.spawn(async move {
-                push_enabled(enabled).await;
-            });
-        }
-        Err(err) => {
-            log::warn!("account trust setting was not sent to the server: {err}");
-        }
+    if let Ok(handle) = hbb_common::tokio::runtime::Handle::try_current() {
+        handle.spawn(async move {
+            push_enabled(enabled).await;
+        });
+        return;
     }
+    // main_set_option runs on the Flutter thread, which has no runtime.
+    // try_current() failing there used to drop the push, so the server kept
+    // the login default (trust enabled) after the switch was turned off.
+    thread::spawn(move || {
+        let runtime = match hbb_common::tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+        {
+            Ok(runtime) => runtime,
+            Err(err) => {
+                log::warn!("account trust setting was not sent to the server: {err}");
+                return;
+            }
+        };
+        runtime.block_on(push_enabled(enabled));
+    });
 }
 
 pub fn spawn_push_current() {
@@ -232,8 +253,48 @@ fn unix_now() -> i64 {
 
 #[cfg(test)]
 mod tests {
+    use std::{
+        io::{Read, Write},
+        net::TcpListener,
+        sync::Mutex,
+        time::Instant,
+    };
+
     use super::*;
-    use hbb_common::sodiumoxide::crypto::sign;
+    use hbb_common::{config::Config, sodiumoxide::crypto::sign};
+
+    static CONFIG_TEST: Mutex<()> = Mutex::new(());
+
+    struct Restore(Vec<(String, String)>);
+
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            for (key, value) in self.0.drain(..) {
+                Config::set_option(key, value);
+            }
+        }
+    }
+
+    fn set_trust_config(api: &str, enabled: &str, token: &str) -> Restore {
+        let keys = ["api-server", OPTION_ENABLE, OPTION_TOKEN];
+        let previous = keys
+            .iter()
+            .map(|key| ((*key).to_owned(), Config::get_option(key)))
+            .collect();
+        Config::set_option("api-server".into(), api.into());
+        Config::set_option(OPTION_ENABLE.into(), enabled.into());
+        Config::set_option(OPTION_TOKEN.into(), token.into());
+        Restore(previous)
+    }
+
+    fn read_http(stream: &mut std::net::TcpStream) -> String {
+        stream
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        let mut buf = [0u8; 4096];
+        let n = stream.read(&mut buf).unwrap_or(0);
+        String::from_utf8_lossy(&buf[..n]).into_owned()
+    }
 
     fn signed(payload: &[u8], secret: &sign::SecretKey, public: &sign::PublicKey) -> (String, String) {
         let signature = sign::sign_detached(payload, secret);
@@ -278,5 +339,54 @@ mod tests {
         assert!(!decide(false, true, "100", "100"));
         assert!(!decide(true, true, "100", "101"));
         assert!(!decide(true, true, "", ""));
+    }
+
+    #[tokio::test]
+    async fn disabled_trust_does_not_request_a_token() {
+        let _lock = CONFIG_TEST.lock().unwrap_or_else(|err| err.into_inner());
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let _restore = set_trust_config(&format!("http://127.0.0.1:{port}"), "N", "token");
+        let started = Instant::now();
+        let token = fetch_token("100000001").await;
+        assert!(token.is_empty());
+        assert!(started.elapsed() < Duration::from_secs(1));
+        drop(listener);
+    }
+
+    #[test]
+    fn setting_push_runs_without_an_ambient_runtime() {
+        let _lock = CONFIG_TEST.lock().unwrap_or_else(|err| err.into_inner());
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let _restore = set_trust_config(&format!("http://127.0.0.1:{port}"), "N", "token");
+        spawn_push_enabled(false);
+        let started = Instant::now();
+        let mut stream = loop {
+            match listener.accept() {
+                Ok((stream, _)) => break stream,
+                Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                    if started.elapsed() > Duration::from_secs(2) {
+                        panic!("account trust setting was not posted");
+                    }
+                    thread::sleep(Duration::from_millis(20));
+                }
+                Err(err) => panic!("{err}"),
+            }
+        };
+        let text = read_http(&mut stream);
+        let _ = stream.write_all(
+            b"HTTP/1.1 200 OK\r\nContent-Length: 11\r\nConnection: close\r\n\r\n{\"ok\":true}",
+        );
+        let _ = stream.flush();
+        let lower = text.to_ascii_lowercase();
+        assert!(
+            lower.starts_with("post /api/account-trust/setting "),
+            "{text}"
+        );
+        assert!(lower.contains("content-type: application/json"), "{text}");
+        assert!(text.contains("\"enabled\":false"), "{text}");
+        thread::sleep(Duration::from_millis(200));
     }
 }
