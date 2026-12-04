@@ -14,6 +14,7 @@ use hbb_common::{
         Engine,
     },
     config::Config,
+    log,
     sodiumoxide::crypto::sign,
 };
 use serde::Deserialize;
