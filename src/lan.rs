@@ -504,6 +504,114 @@ fn discover_lan_rendezvous_blocking(port: u16) -> Option<SocketAddr> {
     None
 }
 
+const HOME_PROBE_INTERVAL: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// While registered through a hbbs found on the LAN, asks once a minute whether the
+/// configured server answers again. A LAN hbbs that keeps answering would otherwise hold the
+/// device there for good, offline on the configured server when the two are not the same.
+pub struct HomeProbe {
+    last: Option<Instant>,
+    task: Option<tokio::task::JoinHandle<bool>>,
+}
+
+impl HomeProbe {
+    pub fn new() -> Self {
+        Self {
+            last: None,
+            task: None,
+        }
+    }
+
+    /// Called on each tick spent on the LAN hbbs. `tcp` asks the way `start_tcp` connects.
+    pub fn tick(&mut self, host: &str, tcp: bool) {
+        if self.task.is_some() {
+            return;
+        }
+        let now = Instant::now();
+        let last = *self.last.get_or_insert(now);
+        if now.duration_since(last) < HOME_PROBE_INTERVAL {
+            return;
+        }
+        self.last = Some(now);
+        let host = host.to_owned();
+        self.task = Some(tokio::spawn(async move {
+            if tcp {
+                tcp_rendezvous_answers(&host).await
+            } else {
+                udp_rendezvous_answers(&host).await
+            }
+        }));
+    }
+
+    /// Resolves once a probe finds the configured server answering.
+    pub async fn answered(&mut self) {
+        loop {
+            let Some(task) = self.task.as_mut() else {
+                return std::future::pending().await;
+            };
+            let answered = task.await.unwrap_or(false);
+            self.task = None;
+            if answered {
+                return;
+            }
+        }
+    }
+}
+
+impl Drop for HomeProbe {
+    fn drop(&mut self) {
+        if let Some(task) = self.task.take() {
+            task.abort();
+        }
+    }
+}
+
+fn is_register_peer_response(bytes: &[u8]) -> bool {
+    matches!(
+        Message::parse_from_bytes(bytes).map(|msg| msg.union),
+        Ok(Some(rendezvous_message::Union::RegisterPeerResponse(_)))
+    )
+}
+
+/// Any address `host` resolves to answers the LAN probe, public addresses included.
+pub async fn udp_rendezvous_answers(host: &str) -> bool {
+    let Some(bytes) = probe_bytes() else {
+        return false;
+    };
+    let Ok(Ok(targets)) = hbb_common::timeout(3_000, tokio::net::lookup_host(host)).await else {
+        return false;
+    };
+    for target in targets.take(4) {
+        let local = if target.is_ipv4() {
+            SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0))
+        } else {
+            SocketAddr::from((std::net::Ipv6Addr::UNSPECIFIED, 0))
+        };
+        let Ok(socket) = tokio::net::UdpSocket::bind(local).await else {
+            continue;
+        };
+        if socket.connect(target).await.is_err() || socket.send(&bytes).await.is_err() {
+            continue;
+        }
+        let mut buf = [0u8; 2048];
+        if let Ok(Ok(n)) = hbb_common::timeout(800, socket.recv(&mut buf)).await {
+            if is_register_peer_response(&buf[..n]) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// `host` takes the connection and handshake `start_tcp` opens with.
+async fn tcp_rendezvous_answers(host: &str) -> bool {
+    let Ok(mut conn) = hbb_common::socket_client::connect_tcp(host, 3_000).await else {
+        return false;
+    };
+    let key = crate::get_key(true).await;
+    crate::secure_tcp(&mut conn, &key).await.is_ok()
+}
+
 #[cfg(test)]
 mod tests {
     use std::net::{Ipv4Addr, SocketAddr};
@@ -585,6 +693,49 @@ mod tests {
             ),
             Some("192.168.1.10:21117".to_owned())
         );
+    }
+
+    #[test]
+    fn the_configured_server_is_seen_answering_again() {
+        hbb_common::tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async {
+                let answering = hbb_common::tokio::net::UdpSocket::bind("127.0.0.1:0")
+                    .await
+                    .unwrap();
+                let answering_host = answering.local_addr().unwrap().to_string();
+                let reply = register_peer_response();
+                hbb_common::tokio::spawn(async move {
+                    let mut buf = [0u8; 2048];
+                    let (_, from) = answering.recv_from(&mut buf).await.unwrap();
+                    answering.send_to(&reply, from).await.unwrap();
+                });
+                assert!(udp_rendezvous_answers(&answering_host).await);
+
+                let silent = hbb_common::tokio::net::UdpSocket::bind("127.0.0.1:0")
+                    .await
+                    .unwrap();
+                let silent_host = silent.local_addr().unwrap().to_string();
+                assert!(!udp_rendezvous_answers(&silent_host).await);
+            });
+    }
+
+    #[test]
+    fn only_an_answering_probe_ends_the_lan_registration() {
+        hbb_common::tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async {
+                let mut probe = HomeProbe::new();
+                probe.task = Some(hbb_common::tokio::spawn(async { false }));
+                assert!(hbb_common::timeout(300, probe.answered()).await.is_err());
+
+                probe.task = Some(hbb_common::tokio::spawn(async { true }));
+                assert!(hbb_common::timeout(300, probe.answered()).await.is_ok());
+            });
     }
 
     #[test]

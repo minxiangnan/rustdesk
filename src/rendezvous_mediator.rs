@@ -458,6 +458,7 @@ impl RendezvousMediator {
         let mut last_register_sent: Option<Instant> = None;
         let mut last_dns_check = Instant::now();
         let mut last_lan_probe: Option<Instant> = None;
+        let mut home_probe = crate::lan::HomeProbe::new();
         let mut old_latency = 0;
         let mut ema_latency = 0;
         loop {
@@ -504,9 +505,18 @@ impl RendezvousMediator {
                         },
                     }
                 },
+                _ = home_probe.answered() => {
+                    if rz.lan_hbbs.is_some() {
+                        log::info!("rendezvous {} answers again, leaving the LAN one", rz.host);
+                        break;
+                    }
+                },
                 _ = timer.tick() => {
                     if SHOULD_EXIT.load(Ordering::SeqCst) {
                         break;
+                    }
+                    if rz.lan_hbbs.is_some() {
+                        home_probe.tick(&rz.host, false);
                     }
                     // The server already told us this device is not deployed. Skip
                     // the whole register / fails / latency / UDP-rebind path until
@@ -724,6 +734,7 @@ impl RendezvousMediator {
         let mut timer = crate::rustdesk_interval(interval(crate::TIMER_OUT));
         let mut last_register_sent: Option<Instant> = None;
         let mut last_recv_msg = Instant::now();
+        let mut home_probe = crate::lan::HomeProbe::new();
         // we won't support connecting to multiple rendzvous servers any more, so we can use a global variable here.
         Config::set_host_key_confirmed(&rz.host_prefix, false);
         loop {
@@ -747,9 +758,16 @@ impl RendezvousMediator {
                     let msg = Message::parse_from_bytes(&bytes)?;
                     rz.handle_resp(msg.union, Sink::Stream(&mut conn), &server, &mut update_latency).await?
                 }
+                _ = home_probe.answered() => {
+                    log::info!("rendezvous {} answers again, leaving the LAN one", rz.host);
+                    break;
+                }
                 _ = timer.tick() => {
                     if SHOULD_EXIT.load(Ordering::SeqCst) {
                         break;
+                    }
+                    if rz.lan_hbbs.is_some() {
+                        home_probe.tick(&rz.host, true);
                     }
                     // https://www.emqx.com/en/blog/mqtt-keep-alive
                     if last_recv_msg.elapsed().as_millis() as u64 > rz.keep_alive as u64 * 3 / 2 {
