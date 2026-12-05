@@ -376,6 +376,18 @@ fn is_lan_v4(ip: IpAddr) -> bool {
     }
 }
 
+/// hbbs on a peer's own LAN, reached there directly or through the router's NAT loopback, sees
+/// the peer at such an address. A punch from outside that LAN cannot reach it; from a network
+/// that routes to it, the connection is made at once.
+pub fn is_private_peer(addr: &SocketAddr) -> bool {
+    match addr.ip() {
+        IpAddr::V4(ip) => is_lan_v4(IpAddr::V4(ip)) || ip.is_link_local(),
+        IpAddr::V6(ip) => ip
+            .to_ipv4_mapped()
+            .map_or(false, |v4| v4.is_private() || v4.is_loopback() || v4.is_link_local()),
+    }
+}
+
 fn host_key(host: &str) -> String {
     let name = hbb_common::socket_client::split_host_port(host)
         .map(|(name, _)| name)
@@ -693,6 +705,21 @@ mod tests {
             ),
             Some("192.168.1.10:21117".to_owned())
         );
+    }
+
+    #[test]
+    fn a_peer_behind_its_own_hbbs_lan_is_not_punched_for_long() {
+        for private in [
+            "192.168.1.20:40000",
+            "10.0.0.5:40000",
+            "172.16.3.4:40000",
+            "[::ffff:192.168.1.20]:40000",
+        ] {
+            assert!(is_private_peer(&private.parse().unwrap()), "{private}");
+        }
+        for public in ["203.0.113.5:40000", "[2001:db8::1]:40000"] {
+            assert!(!is_private_peer(&public.parse().unwrap()), "{public}");
+        }
     }
 
     #[test]

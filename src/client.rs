@@ -1467,7 +1467,10 @@ impl Client {
         let direct_failures = interface.get_lch().read().unwrap().direct_failures;
         let mut connect_timeout = 0;
         const MIN: u64 = 1000;
-        if is_local || peer_nat_type == NatType::SYMMETRIC {
+        if is_local
+            || peer_nat_type == NatType::SYMMETRIC
+            || crate::lan::is_private_peer(&peer)
+        {
             connect_timeout = MIN;
         } else {
             if relay_server.is_empty() {
