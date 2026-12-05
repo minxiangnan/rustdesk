@@ -36,5 +36,7 @@ jobs:
     uses: ./.github/workflows/flutter-build.yml
     with:
       upload-artifact: false
-      # Empty on pull_request and push, which keep the full matrix.
-      light: ${{ inputs.light == true }}
+      # A run by hand follows its input. A pull request or a push builds the
+      # full matrix on rustdesk/rustdesk, and the light set on a fork: there
+      # every push to an open pull request started the full matrix again.
+      light: ${{ github.event_name == 'workflow_dispatch' && inputs.light == true || github.event_name != 'workflow_dispatch' && github.repository != 'rustdesk/rustdesk' }}
