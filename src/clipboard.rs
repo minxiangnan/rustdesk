@@ -119,6 +119,14 @@ fn read_clipboard_message(
 
 #[cfg(all(feature = "unix-file-copy-paste", target_os = "macos"))]
 pub fn is_file_url_set_by_rustdesk(url: &Vec<String>) -> bool {
+    // Files this process downloaded from the peer when the peer copied them.
+    if !url.is_empty()
+        && url
+            .iter()
+            .all(|s| clipboard::platform::unix::macos::is_downloaded_file_url(s))
+    {
+        return true;
+    }
     if url.len() != 1 {
         return false;
     }
@@ -410,8 +418,11 @@ impl ClipboardContext {
     ) -> ResultType<Vec<ClipboardData>> {
         #[cfg(all(feature = "unix-file-copy-paste", target_os = "macos"))]
         {
+            // Neither the lazy placeholder nor files downloaded from the peer are a
+            // copy made on this side, so neither is offered to the peer.
             if formats.iter().any(|f| matches!(f, ClipboardFormat::FileUrl))
-                && clipboard::platform::unix::macos::has_rustdesk_file_url_owner()
+                && (clipboard::platform::unix::macos::has_rustdesk_file_url_owner()
+                    || clipboard::platform::unix::macos::has_rustdesk_downloaded_files())
             {
                 return Ok(vec![]);
             }

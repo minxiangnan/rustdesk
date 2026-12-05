@@ -371,6 +371,8 @@ class FfiModel with ChangeNotifier {
         parent.target?.fileModel.receiveFileDir(evt);
       } else if (name == 'empty_dirs') {
         parent.target?.fileModel.receiveEmptyDirs(evt);
+      } else if (name == 'file_paste_progress') {
+        parent.target?.updateFilePasteProgress(evt);
       } else if (name == 'job_progress') {
         parent.target?.fileModel.jobController.tryUpdateJobProgress(evt);
       } else if (name == 'job_done') {
@@ -4046,6 +4048,27 @@ class FFI {
 
   /// dialogManager use late to ensure init after main page binding [globalKey]
   late final dialogManager = OverlayDialogManager();
+
+  /// Files copied on the peer and being received for a paste on this side.
+  /// The state is '' (nothing to show), 'running', 'done', 'failed' or
+  /// 'canceled'. Shown by [FilePasteProgress].
+  final filePasteState = ''.obs;
+  final filePastePercent = 0.obs;
+  Timer? _filePasteHideTimer;
+
+  void updateFilePasteProgress(Map<String, dynamic> evt) {
+    final state = evt['state']?.toString() ?? '';
+    filePastePercent.value = int.tryParse(evt['percent']?.toString() ?? '') ?? 0;
+    filePasteState.value = state;
+    _filePasteHideTimer?.cancel();
+    _filePasteHideTimer = null;
+    if (state.isNotEmpty && state != 'running') {
+      // The result stays on screen for a moment, then the indicator goes.
+      _filePasteHideTimer = Timer(const Duration(seconds: 3), () {
+        filePasteState.value = '';
+      });
+    }
+  }
 
   late final SessionID sessionId;
   late final ImageModel imageModel; // session

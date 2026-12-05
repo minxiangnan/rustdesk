@@ -1012,6 +1012,15 @@ class _RemotePageState extends State<RemotePage>
             QualityMonitor(_ffi.qualityMonitorModel), null, null),
       ),
     );
+    // Not wrapped in a pointer region: the indicator ignores the pointer, so
+    // whatever is under it in the remote session still gets every event.
+    paints.add(
+      Positioned(
+        top: 10,
+        left: 10,
+        child: FilePasteProgress(_ffi),
+      ),
+    );
     return Stack(
       children: paints,
     );

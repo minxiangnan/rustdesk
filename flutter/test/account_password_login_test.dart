@@ -98,7 +98,10 @@ void main() {
       binding.authenticatedProvider = null;
       await openLogin(tester);
       final hidden = option == 'Y';
-      expect(find.byType(TextField), hidden ? findsNothing : findsNWidgets(2));
+      // Server address, username and password.
+      expect(find.byType(TextField), hidden ? findsNothing : findsNWidgets(3));
+      expect(find.widgetWithText(TextField, 'Server'),
+          hidden ? findsNothing : findsOneWidget);
       expect(find.widgetWithText(ElevatedButton, 'Login'),
           hidden ? findsNothing : findsOneWidget);
       expect(find.text('or'), hidden ? findsNothing : findsOneWidget);

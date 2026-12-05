@@ -93,14 +93,20 @@ impl PasteObserver {
                         && (event.flag & StreamFlags::ITEM_REMOVED) == StreamFlags::NONE
                         && (event.flag & StreamFlags::IS_FILE) != StreamFlags::NONE
                     {
-                        let source_file = observer_info
-                            .lock()
-                            .unwrap()
-                            .as_ref()
-                            .map(|x| Self::get_file_from_path(&x.source_path));
-                        if let Some(source_file) = source_file {
+                        let source = observer_info.lock().unwrap().as_ref().map(|x| {
+                            (
+                                Self::get_file_from_path(&x.source_path),
+                                x.source_path.clone(),
+                            )
+                        });
+                        if let Some((source_file, source_path)) = source {
                             let file = Self::get_file_from_path(&event.path);
-                            if source_file == file {
+                            // The whole disk is watched, so the source placeholder's own
+                            // creation under /tmp arrives here too, as /private/tmp/... .
+                            // It has the name being looked for but it is not a paste.
+                            let is_source = event.path == source_path
+                                || event.path.strip_prefix("/private") == Some(source_path.as_str());
+                            if source_file == file && !is_source {
                                 if let Some(observer_info) = observer_info.lock().unwrap().as_mut()
                                 {
                                     observer_info.target_path = event.path.clone();

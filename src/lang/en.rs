@@ -296,5 +296,8 @@ pub static ref T: std::collections::HashMap<&'static str, &'static str> =
         ("wayland-drm-tip", "For unattended access on Wayland, try DRM screen capture, or use X11 if it does not work."),
         ("login-wayland-drm-tip", "To access the Wayland login screen, try DRM screen capture or switch it to X11."),
         ("unicode-input-tip", "Capture Unicode text sent by tools such as KeePassXC Auto-Type. Requires input source 1."),
+        ("account-server-config-applied-tip", "The ID server, relay server and key are now set from the account server."),
+        ("account-server-unreachable-tip", "Signed in, but this device cannot reach {}. On the server's own LAN this can be expected, and the LAN address is used instead. Otherwise check that ports 21115 to 21117 on the server are open and forwarded."),
+        ("account-server-not-https-tip", "The server address is not https, so the ID server, relay server and key were not set from it."),
     ].iter().cloned().collect();
 }

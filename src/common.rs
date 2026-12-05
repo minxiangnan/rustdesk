@@ -1610,7 +1610,11 @@ fn parse_json_header_entries(header: &str) -> ResultType<Vec<HeaderEntry>> {
 }
 
 /// Returns (status_code, body_text). Separating status so the wrapper can decide on fallback.
-async fn post_request_http(url: &str, body: &str, header: &str) -> ResultType<(u16, String)> {
+pub(crate) async fn post_request_http(
+    url: &str,
+    body: &str,
+    header: &str,
+) -> ResultType<(u16, String)> {
     let proxy_conf = Config::get_socks();
     let tls_url = get_url_for_tls(url, &proxy_conf);
     let tls_type = get_cached_tls_type(tls_url);
