@@ -167,7 +167,17 @@ pub fn prefetch_token(peer_id: &str) {
     };
     let id = peer_id.to_owned();
     let handle = runtime.spawn(async move { request_token(&id).await });
-    let previous = PREFETCHED.lock().unwrap().insert(
+    let mut prefetched = PREFETCHED.lock().unwrap();
+    // A session that ended before its login never took its token. A stale one
+    // is not used anyway, so it goes here rather than staying for good.
+    prefetched.retain(|_, p| {
+        let fresh = p.started.elapsed() < PREFETCH_FRESH;
+        if !fresh {
+            p.handle.abort();
+        }
+        fresh
+    });
+    let previous = prefetched.insert(
         peer_id.to_owned(),
         Prefetched {
             started: Instant::now(),
@@ -699,6 +709,23 @@ mod tests {
         // Either the discarded request never reached the server, or it did and
         // its token was thrown away: the login gets a token of its own.
         assert_eq!(token, format!("tok-{}", server.requests()));
+    }
+
+    #[tokio::test]
+    async fn a_token_no_login_took_does_not_stay() {
+        let _lock = CONFIG_TEST.lock().unwrap_or_else(|err| err.into_inner());
+        let server = KeepAliveServer::start(|n| (200, format!("{{\"token\":\"tok-{n}\"}}")));
+        let _restore = set_trust_config(&format!("http://127.0.0.1:{}", server.port), "Y", "access");
+        PREFETCHED.lock().unwrap().insert(
+            "555000555".to_owned(),
+            Prefetched {
+                started: Instant::now() - PREFETCH_FRESH,
+                handle: tokio::spawn(async { "tok-stale".to_owned() }),
+            },
+        );
+        prefetch_token("666000666");
+        assert!(!PREFETCHED.lock().unwrap().contains_key("555000555"));
+        discard_prefetched("666000666");
     }
 
     #[test]
