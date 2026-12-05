@@ -638,6 +638,9 @@ impl RendezvousMediator {
                 }
             }
             Some(rendezvous_message::Union::PunchHole(ph)) => {
+                // A peer is about to connect. Its login may carry a trust token
+                // to check with the API server, so that connection is opened now.
+                crate::account_trust::warm_up();
                 let rz = self.clone();
                 let server = server.clone();
                 tokio::spawn(async move {
@@ -645,6 +648,7 @@ impl RendezvousMediator {
                 });
             }
             Some(rendezvous_message::Union::RequestRelay(rr)) => {
+                crate::account_trust::warm_up();
                 let rz = self.clone();
                 let server = server.clone();
                 tokio::spawn(async move {
@@ -652,6 +656,7 @@ impl RendezvousMediator {
                 });
             }
             Some(rendezvous_message::Union::FetchLocalAddr(fla)) => {
+                crate::account_trust::warm_up();
                 let rz = self.clone();
                 let server = server.clone();
                 tokio::spawn(async move {

@@ -4894,6 +4894,7 @@ async fn send_login(
     let account_trust_token = if peer.is_secured() {
         crate::account_trust::fetch_token(&peer_id).await
     } else {
+        crate::account_trust::discard_prefetched(&peer_id);
         String::new()
     };
     lc.write().unwrap().account_trust_token = account_trust_token;

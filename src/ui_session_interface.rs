@@ -1989,6 +1989,9 @@ pub async fn io_loop<T: InvokeUiSession>(handler: Session<T>, round: u32) {
     // the token went, unencrypted, to whatever answered as the rendezvous server, the LAN
     // fallback's first responder included. It now only goes to the API server.
     let token = String::new();
+    // Ask the API server for a same-account trust token now, while the
+    // connection to the peer is made, instead of after the peer answers.
+    crate::account_trust::prefetch_token(&handler.get_id());
     let key = crate::get_key(false).await;
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     if handler.is_port_forward() {
