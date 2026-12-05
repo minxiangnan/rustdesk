@@ -837,5 +837,8 @@ pub static ref T: std::collections::HashMap<&'static str, &'static str> =
         ("Copied files are ready to paste", ""),
         ("Receiving copied files was canceled", ""),
         ("Failed to receive copied files", ""),
+        ("account-server-config-applied-tip", ""),
+        ("account-server-unreachable-tip", ""),
+        ("account-server-not-https-tip", ""),
     ].iter().cloned().collect();
 }
