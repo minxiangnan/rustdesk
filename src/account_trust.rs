@@ -157,7 +157,7 @@ pub fn pubkey_from_user_info(value: &str) -> String {
 pub fn prefetch_token(peer_id: &str) {
     if peer_id.is_empty()
         || !trust_enabled()
-        || Config::get_option(OPTION_TOKEN).is_empty()
+        || option(OPTION_TOKEN).is_empty()
         || api_url("account-trust/token").is_none()
     {
         return;
@@ -219,8 +219,20 @@ pub async fn fetch_token(peer_id: &str) -> String {
     request_token(peer_id).await
 }
 
+/// An option as this process sees it. The server process owns the config. A
+/// desktop UI process, which asks for tokens and pushes the setting, gets the
+/// server's options over IPC: its own `Config` is the copy read at startup and
+/// misses a sign-in, a new API server, or the switch turned off since then.
+fn option(key: &str) -> String {
+    #[cfg(not(any(target_os = "android", target_os = "ios", test)))]
+    if !crate::is_server() {
+        return crate::ui_interface::get_option(key);
+    }
+    Config::get_option(key)
+}
+
 fn trust_enabled() -> bool {
-    hbb_common::config::option2bool(OPTION_ENABLE, &Config::get_option(OPTION_ENABLE))
+    hbb_common::config::option2bool(OPTION_ENABLE, &option(OPTION_ENABLE))
 }
 
 /// Opens the connection to the API server ahead of a login that will need it.
@@ -229,8 +241,8 @@ fn trust_enabled() -> bool {
 /// trust check costs one round trip.
 pub fn warm_up() {
     if !trust_enabled()
-        || Config::get_option(OPTION_TOKEN).is_empty()
-        || Config::get_option(OPTION_PUBKEY).is_empty()
+        || option(OPTION_TOKEN).is_empty()
+        || option(OPTION_PUBKEY).is_empty()
     {
         return;
     }
@@ -259,10 +271,10 @@ async fn request_token(peer_id: &str) -> String {
     // The server also refuses a controller whose device flag is off. This
     // device must stop asking before that round trip: login resets the server
     // flag to on, and the push below can fail.
-    if !hbb_common::config::option2bool(OPTION_ENABLE, &Config::get_option(OPTION_ENABLE)) {
+    if !hbb_common::config::option2bool(OPTION_ENABLE, &option(OPTION_ENABLE)) {
         return String::new();
     }
-    let access = Config::get_option(OPTION_TOKEN);
+    let access = option(OPTION_TOKEN);
     if access.is_empty() {
         return String::new();
     }
@@ -292,11 +304,11 @@ pub async fn presented_token_authorizes(token: &str, my_id: &str, peer_id: &str)
     if token.is_empty() || my_id.is_empty() || peer_id.is_empty() {
         return false;
     }
-    if !hbb_common::config::option2bool(OPTION_ENABLE, &Config::get_option(OPTION_ENABLE)) {
+    if !hbb_common::config::option2bool(OPTION_ENABLE, &option(OPTION_ENABLE)) {
         return false;
     }
-    let pubkey = Config::get_option(OPTION_PUBKEY);
-    let access = Config::get_option(OPTION_TOKEN);
+    let pubkey = option(OPTION_PUBKEY);
+    let access = option(OPTION_TOKEN);
     if pubkey.is_empty() || access.is_empty() {
         return false;
     }
@@ -352,12 +364,12 @@ pub fn spawn_push_enabled(enabled: bool) {
 }
 
 pub fn spawn_push_current() {
-    let enabled = hbb_common::config::option2bool(OPTION_ENABLE, &Config::get_option(OPTION_ENABLE));
+    let enabled = hbb_common::config::option2bool(OPTION_ENABLE, &option(OPTION_ENABLE));
     spawn_push_enabled(enabled);
 }
 
 async fn push_enabled(enabled: bool) {
-    let access = Config::get_option(OPTION_TOKEN);
+    let access = option(OPTION_TOKEN);
     if access.is_empty() {
         return;
     }
@@ -374,8 +386,8 @@ async fn push_enabled(enabled: bool) {
 
 fn api_url(path: &str) -> Option<String> {
     let base = crate::common::get_api_server(
-        Config::get_option("api-server"),
-        Config::get_option("custom-rendezvous-server"),
+        option("api-server"),
+        option("custom-rendezvous-server"),
     );
     if base.is_empty() {
         return None;
