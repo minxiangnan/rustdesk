@@ -278,6 +278,13 @@ pub fn set_local_option(key: String, value: String) {
         if !offered.is_empty() && get_option(crate::account_trust::OPTION_PUBKEY).is_empty() {
             set_option(crate::account_trust::OPTION_PUBKEY.to_owned(), offered);
         }
+        // The server process holds a copy of the access token for trust. A device signed
+        // in before it was handed over, or whose server config was reset, gets it back
+        // with the next account refresh instead of only at the next sign-in.
+        let access = LocalConfig::get_option("access_token");
+        if !access.is_empty() && get_option(crate::account_trust::OPTION_TOKEN) != access {
+            set_option(crate::account_trust::OPTION_TOKEN.to_owned(), access);
+        }
     }
     LocalConfig::set_option(key, value);
 }
