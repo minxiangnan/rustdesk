@@ -9,7 +9,7 @@ use crate::{
     },
     send_data, ClipboardFile, CliprdrError, CliprdrServiceContext, ProgressPercent,
 };
-use hbb_common::{allow_err, bail, log, ResultType};
+use hbb_common::{bail, log, ResultType};
 use objc2::{msg_send_id, rc::autoreleasepool, rc::Id, runtime::ProtocolObject, ClassType};
 use objc2_app_kit::{NSPasteboard, NSPasteboardTypeFileURL};
 use objc2_foundation::{NSArray, NSString, NSURL};
@@ -678,7 +678,31 @@ fn handle_paste_result(task_info: &PasteObserverInfo) {
     let data = ClipboardFile::FormatDataRequest {
         requested_format_id: task_info.file_descriptor_id,
     };
-    allow_err!(send_data(task_info.conn_id as _, data));
+    if let Err(e) = send_data(task_info.conn_id as _, data) {
+        log::error!("failed to ask for the pasted file list: {e}");
+        remove_paste_placeholder();
+        return;
+    }
+    expire_unanswered_paste(task_info.target_path.clone(), PASTE_LIST_WAIT);
+}
+
+/// A peer that never answers the file list request, or a session that ended
+/// before it did, left the hidden placeholder in the folder for good.
+const PASTE_LIST_WAIT: Duration = Duration::from_secs(30);
+
+fn expire_unanswered_paste(target_path: String, after: Duration) {
+    thread::spawn(move || {
+        thread::sleep(after);
+        let unanswered = PASTE_OBSERVER_INFO
+            .lock()
+            .unwrap()
+            .as_ref()
+            .is_some_and(|info| info.target_path == target_path);
+        if unanswered {
+            log::warn!("the peer did not send the pasted file list, removing {target_path}");
+            remove_paste_placeholder();
+        }
+    });
 }
 
 #[inline]
@@ -747,6 +771,37 @@ mod tests {
 
     // Both pasteboard tests write to the one general pasteboard.
     static PASTEBOARD_TEST: Mutex<()> = Mutex::new(());
+
+    #[test]
+    fn an_unanswered_paste_does_not_leave_its_placeholder() {
+        let _lock = PASTEBOARD_TEST.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let dir = std::env::temp_dir().join(format!("rd-paste-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let unanswered = dir.join(".rustdesk_unanswered");
+        let answered = dir.join(".rustdesk_answered");
+        std::fs::write(&unanswered, b"").unwrap();
+        std::fs::write(&answered, b"").unwrap();
+
+        PASTE_OBSERVER_INFO.lock().unwrap().replace(PasteObserverInfo {
+            target_path: unanswered.to_string_lossy().to_string(),
+            ..Default::default()
+        });
+        expire_unanswered_paste(
+            unanswered.to_string_lossy().to_string(),
+            Duration::from_millis(50),
+        );
+        // A list that arrived in time took the placeholder over: the wait for
+        // an earlier paste leaves it alone.
+        expire_unanswered_paste(
+            answered.to_string_lossy().to_string(),
+            Duration::from_millis(50),
+        );
+        std::thread::sleep(Duration::from_millis(500));
+        assert!(!unanswered.exists());
+        assert!(answered.exists());
+        assert!(PASTE_OBSERVER_INFO.lock().unwrap().is_none());
+        std::fs::remove_dir_all(&dir).ok();
+    }
 
     fn description(name: &str, kind: FileType, size: u64) -> FileDescription {
         FileDescription {
