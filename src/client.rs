@@ -4808,11 +4808,9 @@ pub async fn handle_hash(
         return true;
     }
 
+    let ask_password = password.is_empty() && !request_approval;
     let password = if password.is_empty() {
         // login without password, the remote side can click accept
-        if !request_approval {
-            interface.msgbox("input-password", "Password Required", "", "");
-        }
         Vec::new()
     } else {
         let mut hasher = Sha256::new();
@@ -4842,6 +4840,16 @@ pub async fn handle_hash(
     {
         interface.on_error(&error.to_string());
         return false;
+    }
+    if ask_password {
+        // A peer on the same account lets this side in on the trust token, and asks for
+        // the password if it does not. Asking first would flash the password box up on
+        // every such connection.
+        if lc.read().unwrap().account_trust_token.is_empty() {
+            interface.msgbox("input-password", "Password Required", "", "");
+        } else {
+            interface.msgbox("connecting", "Connecting...", "Logging in...", "");
+        }
     }
     lc.write().unwrap().hash = hash;
     true

@@ -3158,6 +3158,12 @@ impl Connection {
                     }
                 }
                 self.try_start_cm(lr.my_id, lr.my_name, false);
+                // A controller that sent a trust token waits for this answer before it
+                // asks for the password.
+                if !trust_token.is_empty() {
+                    self.send_login_error(crate::client::LOGIN_MSG_PASSWORD_EMPTY)
+                        .await;
+                }
             } else {
                 let (failure, res) = self.check_failure(0).await;
                 if !res {
