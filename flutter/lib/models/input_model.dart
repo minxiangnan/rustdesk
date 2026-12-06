@@ -1796,6 +1796,79 @@ class InputModel {
     _trackpadLastDelta = Offset.zero;
   }
 
+  // Two fingers moving together on a phone or tablet scroll the remote the
+  // way a laptop trackpad does: smoothly, on both axes, and with momentum.
+  // They are sent as trackpad scrolls, which a Windows peer reads in wheel
+  // units (120 a notch) and a macOS peer in pixels. Other peers take whole
+  // wheel steps.
+  static const double _mobileScrollWinUnitsPerDp = 4.0;
+  static const double _mobileScrollMacPxPerDp = 2.0;
+  static const double _mobileScrollDpPerStep = 24.0;
+  // A glide starts above this finger speed, in logical pixels a second.
+  static const double _mobileScrollMinFlingSpeed = 400.0;
+  var _mobileScrollUnsent = Offset.zero;
+
+  /// An Android peer is driven by touch: two fingers keep moving the canvas.
+  bool get mobileTwoFingerScrollSupported =>
+      !isViewOnly && !isViewCamera && peerPlatform != kPeerPlatformAndroid;
+
+  Offset _mobileScrollUnits(Offset fingerDelta) {
+    final delta = fingerDelta * _trackpadSpeedInner;
+    switch (peerPlatform) {
+      case kPeerPlatformWindows:
+        return delta * _mobileScrollWinUnitsPerDp;
+      case kPeerPlatformMacOS:
+        return delta * _mobileScrollMacPxPerDp;
+      default:
+        return delta / _mobileScrollDpPerStep;
+    }
+  }
+
+  void onMobileScrollStart() {
+    stopMobileScrollFling();
+    _mobileScrollUnsent = Offset.zero;
+  }
+
+  void onMobileScrollUpdate(Offset fingerDelta) {
+    if (!mobileTwoFingerScrollSupported) return;
+    _mobileScrollUnsent +=
+        _mobileScrollUnits(_filterTrackpadDeltaAxis(fingerDelta));
+    final x = _mobileScrollUnsent.dx.truncate();
+    final y = _mobileScrollUnsent.dy.truncate();
+    if (x == 0 && y == 0) return;
+    _mobileScrollUnsent -= Offset(x.toDouble(), y.toDouble());
+    bind.sessionSendMouse(
+        sessionId: sessionId,
+        msg: '{"type": "trackpad", "x": "$x", "y": "$y"}');
+  }
+
+  /// [velocity] is the finger speed when the fingers left the screen.
+  void onMobileScrollEnd(Offset velocity) {
+    _mobileScrollUnsent = Offset.zero;
+    if (!mobileTwoFingerScrollSupported) return;
+    // Whole wheel steps do not glide.
+    if (peerPlatform != kPeerPlatformWindows &&
+        peerPlatform != kPeerPlatformMacOS) {
+      return;
+    }
+    final v = _filterTrackpadDeltaAxis(velocity);
+    if (v.distance < _mobileScrollMinFlingSpeed) return;
+    // The glide sends a step every 30 ms and shrinks it by 3% each time, so it
+    // covers about 33 steps. A 60th of the speed glides about half a second's
+    // worth of the finger's travel.
+    final step = _mobileScrollUnits(v / 60);
+    _stopFling = false;
+    _fling = true;
+    _scheduleFling(step.dx, step.dy, _flingBaseDelay);
+  }
+
+  /// A new touch stops a glide, as it does on the phone itself.
+  void stopMobileScrollFling() {
+    _stopFling = true;
+    _flingTimer?.cancel();
+    _fling = false;
+  }
+
   // iOS Magic Mouse duplicate event detection.
   // When using Magic Mouse on iPad, iOS may emit both mouse and touch events
   // for the same click in certain areas (like top-left corner).

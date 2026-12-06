@@ -299,5 +299,6 @@ pub static ref T: std::collections::HashMap<&'static str, &'static str> =
         ("account-server-config-applied-tip", "The ID server, relay server and key are now set from the account server."),
         ("account-server-unreachable-tip", "Signed in, but this device cannot reach {}. On the server's own LAN this can be expected, and the LAN address is used instead. Otherwise check that ports 21115 to 21117 on the server are open and forwarded."),
         ("account-server-not-https-tip", "The server address is not https, so the ID server, relay server and key were not set from it."),
+        ("two-finger-move-touch-tip", "Scroll, or move the canvas when zoomed in"),
     ].iter().cloned().collect();
 }

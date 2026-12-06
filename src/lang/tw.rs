@@ -840,5 +840,6 @@ pub static ref T: std::collections::HashMap<&'static str, &'static str> =
         ("account-server-config-applied-tip", "已依帳號伺服器自動設定 ID 伺服器、轉送伺服器和 Key"),
         ("account-server-unreachable-tip", "已登入，但這台裝置連不上 {}。如果它和伺服器在同一個區域網路，這可能是正常的，會自動改走內網位址；否則請檢查伺服器的 21115 到 21117 連接埠是否已開放並轉送。"),
         ("account-server-not-https-tip", "伺服器位址不是 https，沒有自動設定 ID 伺服器、轉送伺服器和 Key"),
+        ("two-finger-move-touch-tip", "捲動；放大時移動畫布"),
     ].iter().cloned().collect();
 }
