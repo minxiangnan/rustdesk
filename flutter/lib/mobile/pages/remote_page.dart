@@ -1200,6 +1200,15 @@ class _KeyHelpToolsState extends State<KeyHelpTools> {
       wrap(isMac ? 'Cmd+S' : 'Ctrl+S', () {
         sendPrompt(isMac, 'VK_S');
       }),
+      wrap(isMac ? 'Cmd+A' : 'Ctrl+A', () {
+        sendPrompt(isMac, 'VK_A');
+      }),
+      wrap(isMac ? 'Cmd+X' : 'Ctrl+X', () {
+        sendPrompt(isMac, 'VK_X');
+      }),
+      wrap(isMac ? 'Cmd+Z' : 'Ctrl+Z', () {
+        sendPrompt(isMac, 'VK_Z');
+      }),
     ];
     final space = size.width > 320 ? 4.0 : 2.0;
     // 500 ms is long enough for this widget to be built!
