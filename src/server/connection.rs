@@ -1831,6 +1831,12 @@ impl Connection {
         if pf.host.is_empty() {
             pf.host = "localhost".to_owned();
         }
+        if crate::common::private_server_enabled() {
+            if pf.host.eq_ignore_ascii_case("localhost") {
+                pf.host = "127.0.0.1".to_owned();
+            }
+            return (crate::check_port(&pf.host, pf.port), is_rdp);
+        }
         (format!("{}:{}", pf.host, pf.port), is_rdp)
     }
 
@@ -3061,6 +3067,14 @@ impl Connection {
                         return false;
                     }
                     let (addr, _is_rdp) = Self::normalize_port_forward_target(&mut pf);
+                    if crate::common::private_server_enabled()
+                        && pf.host != crate::common::PRIVATE_SERVER_HOST
+                        && addr.parse::<SocketAddr>().is_err()
+                    {
+                        self.send_login_error("Use an IP address for the tunnel target")
+                            .await;
+                        return false;
+                    }
                     self.port_forward_address = addr;
                 }
                 _ => {
