@@ -39,29 +39,72 @@ class DesktopAccountPanel extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final colors = theme.colorScheme;
     final user = gFFI.userModel;
     return Obx(() {
       final signedIn = user.sessionVerified.value;
+      final account = user.accountLabelWithHandle;
       return Padding(
-        padding: const EdgeInsets.fromLTRB(20, 18, 16, 4),
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.stretch,
-          children: [
-            if (signedIn)
-              Text(
-                user.accountLabelWithHandle,
-                style: Theme.of(context).textTheme.bodySmall,
-                maxLines: 1,
-                overflow: TextOverflow.ellipsis,
+        padding: const EdgeInsets.fromLTRB(13, 18, 13, 0),
+        child: Container(
+          padding: const EdgeInsets.fromLTRB(10, 10, 10, 6),
+          decoration: BoxDecoration(
+            color: colors.surface,
+            border: Border.all(color: theme.dividerColor),
+            borderRadius: BorderRadius.circular(10),
+          ),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              Row(
+                children: [
+                  Icon(
+                    Icons.account_circle_outlined,
+                    size: 17,
+                    color: colors.primary,
+                  ),
+                  const SizedBox(width: 6),
+                  Expanded(
+                    child: Text(
+                      translate('Account'),
+                      style: theme.textTheme.labelLarge,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                    ),
+                  ),
+                ],
               ),
-            Align(
-              alignment: Alignment.centerLeft,
-              child: OutlinedButton(
-                onPressed: signedIn ? logOutConfirmDialog : loginDialog,
-                child: Text(translate(signedIn ? 'Logout' : 'Login')),
-              ),
-            ),
-          ],
+              if (signedIn) ...[
+                const SizedBox(height: 6),
+                Tooltip(
+                  message: account,
+                  child: Text(
+                    account,
+                    style: theme.textTheme.bodySmall,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                  ),
+                ),
+                Align(
+                  alignment: Alignment.centerLeft,
+                  child: TextButton.icon(
+                    style: TextButton.styleFrom(
+                      foregroundColor: colors.onSurfaceVariant,
+                      padding: const EdgeInsets.symmetric(horizontal: 4),
+                    ),
+                    onPressed: logOutConfirmDialog,
+                    icon: const Icon(Icons.logout, size: 15),
+                    label: Text(translate('Logout')),
+                  ),
+                ),
+              ] else
+                FilledButton(
+                  onPressed: loginDialog,
+                  child: Text(translate('Login')),
+                ),
+            ],
+          ),
         ),
       );
     });
@@ -533,22 +576,37 @@ class _DesktopHomePageState extends State<DesktopHomePage>
       final isOutgoingOnly = bind.isOutgoingOnly();
       if (!(isOutgoingOnly || bind.mainIsCanScreenRecording(prompt: false))) {
         if (privateNetworkEnabled) {
+          final theme = Theme.of(context);
+          final colors = theme.colorScheme;
           return Padding(
-            padding: const EdgeInsets.fromLTRB(20, 16, 16, 0),
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Text(translate('private-screen-recording-required'),
-                    style: Theme.of(context).textTheme.bodySmall),
-                TextButton(
-                  onPressed: () {
-                    bind.mainIsCanScreenRecording(prompt: true);
-                    watchIsCanScreenRecording = true;
-                    openScreenRecordingSettings();
-                  },
-                  child: Text(translate('Configure')),
-                ),
-              ],
+            padding: const EdgeInsets.fromLTRB(13, 10, 13, 12),
+            child: Container(
+              padding: const EdgeInsets.fromLTRB(10, 10, 10, 4),
+              decoration: BoxDecoration(
+                color: colors.primary.withOpacity(0.08),
+                borderRadius: BorderRadius.circular(10),
+              ),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(
+                    translate('private-screen-recording-required'),
+                    style: theme.textTheme.bodySmall,
+                  ),
+                  TextButton.icon(
+                    style: TextButton.styleFrom(
+                      padding: const EdgeInsets.symmetric(horizontal: 4),
+                    ),
+                    onPressed: () {
+                      bind.mainIsCanScreenRecording(prompt: true);
+                      watchIsCanScreenRecording = true;
+                      openScreenRecordingSettings();
+                    },
+                    icon: const Icon(Icons.settings_outlined, size: 15),
+                    label: Text(translate('Configure')),
+                  ),
+                ],
+              ),
             ),
           );
         }

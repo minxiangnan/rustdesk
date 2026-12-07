@@ -709,7 +709,10 @@ class _PrivateSignInPageState extends State<PrivateSignInPage> {
   final _formKey = GlobalKey<FormState>();
   late final TextEditingController _username;
   final _password = TextEditingController();
-  final _server = TextEditingController(text: 'https://$privateServerHost:8443');
+  final _server = TextEditingController(
+    text: 'https://$privateServerHost:8443',
+  );
+  bool _confirming = false;
   bool _busy = false;
   bool _hidePassword = true;
   String? _error;
@@ -729,21 +732,67 @@ class _PrivateSignInPageState extends State<PrivateSignInPage> {
   }
 
   Future<void> _submit() async {
-    if (_busy || !_formKey.currentState!.validate()) return;
+    if (_busy || _confirming || _formKey.currentState?.validate() != true) {
+      return;
+    }
+    final username = _username.text.trim();
+    setState(() => _confirming = true);
+    final confirmed = await showDialog<bool>(
+      context: context,
+      barrierDismissible: false,
+      builder:
+          (dialogContext) => AlertDialog(
+            title: Text(translate('Confirmation')),
+            scrollable: true,
+            content: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Text(translate('Server')),
+                SelectableText(
+                  _server.text,
+                  style: Theme.of(dialogContext).textTheme.bodyLarge,
+                ),
+                const SizedBox(height: 12),
+                Text(translate('Account')),
+                SelectableText(
+                  username,
+                  style: Theme.of(dialogContext).textTheme.bodyLarge,
+                ),
+              ],
+            ),
+            actions: [
+              TextButton(
+                autofocus: true,
+                onPressed: () => Navigator.pop(dialogContext, false),
+                child: Text(translate('Cancel')),
+              ),
+              FilledButton(
+                onPressed: () => Navigator.pop(dialogContext, true),
+                child: Text(translate('Confirm sign-in')),
+              ),
+            ],
+          ),
+    );
+    if (!mounted) return;
     setState(() {
-      _busy = true;
-      _error = null;
+      _confirming = false;
+      _busy = confirmed == true;
+      if (_busy) _error = null;
     });
+    if (!_busy) return;
     final user = gFFI.userModel;
     try {
-      final response = await user.login(LoginRequest(
-        username: _username.text.trim(),
-        password: _password.text,
-        id: await bind.mainGetMyId(),
-        uuid: await bind.mainGetUuid(),
-        autoLogin: true,
-        type: HttpType.kAuthReqTypeAccount,
-      ));
+      final response = await user.login(
+        LoginRequest(
+          username: username,
+          password: _password.text,
+          id: await bind.mainGetMyId(),
+          uuid: await bind.mainGetUuid(),
+          autoLogin: true,
+          type: HttpType.kAuthReqTypeAccount,
+        ),
+      );
       if (!mounted) return;
       if (response.type == HttpType.kAuthResTypeEmailCheck) {
         await verificationCodeDialog(
@@ -773,6 +822,7 @@ class _PrivateSignInPageState extends State<PrivateSignInPage> {
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
+    final colors = theme.colorScheme;
     return Scaffold(
       body: Center(
         child: SingleChildScrollView(
@@ -782,7 +832,7 @@ class _PrivateSignInPageState extends State<PrivateSignInPage> {
             padding: const EdgeInsets.all(30),
             decoration: BoxDecoration(
               color: theme.colorScheme.surface,
-              borderRadius: BorderRadius.circular(18),
+              borderRadius: BorderRadius.circular(16),
               border: Border.all(color: theme.dividerColor),
             ),
             child: Form(
@@ -791,7 +841,27 @@ class _PrivateSignInPageState extends State<PrivateSignInPage> {
                 mainAxisSize: MainAxisSize.min,
                 crossAxisAlignment: CrossAxisAlignment.stretch,
                 children: [
-                  Text(translate('Login'), style: theme.textTheme.headlineSmall),
+                  Row(
+                    children: [
+                      Container(
+                        padding: const EdgeInsets.all(12),
+                        decoration: BoxDecoration(
+                          color: colors.primary.withOpacity(0.10),
+                          borderRadius: BorderRadius.circular(12),
+                        ),
+                        child: Icon(Icons.lock_outline, color: colors.primary),
+                      ),
+                      const SizedBox(width: 12),
+                      Expanded(
+                        child: Text(
+                          translate('Login'),
+                          style: theme.textTheme.headlineSmall?.copyWith(
+                            fontWeight: FontWeight.w600,
+                          ),
+                        ),
+                      ),
+                    ],
+                  ),
                   const SizedBox(height: 24),
                   TextFormField(
                     controller: _server,
@@ -804,7 +874,7 @@ class _PrivateSignInPageState extends State<PrivateSignInPage> {
                   const SizedBox(height: 14),
                   TextFormField(
                     controller: _username,
-                    enabled: !_busy,
+                    enabled: !_busy && !_confirming,
                     autofocus: true,
                     textInputAction: TextInputAction.next,
                     keyboardType: TextInputType.emailAddress,
@@ -819,7 +889,7 @@ class _PrivateSignInPageState extends State<PrivateSignInPage> {
                   const SizedBox(height: 14),
                   TextFormField(
                     controller: _password,
-                    enabled: !_busy,
+                    enabled: !_busy && !_confirming,
                     obscureText: _hidePassword,
                     onFieldSubmitted: (_) => _submit(),
                     decoration: InputDecoration(
@@ -846,12 +916,25 @@ class _PrivateSignInPageState extends State<PrivateSignInPage> {
                             child: Text(message, style: TextStyle(color: theme.colorScheme.error)),
                           );
                   }),
-                  FilledButton(
-                    onPressed: _busy ? null : _submit,
-                    child: Padding(
-                      padding: const EdgeInsets.symmetric(vertical: 9),
-                      child: Text(translate(_busy ? 'Waiting' : 'Login')),
+                  FilledButton.icon(
+                    style: FilledButton.styleFrom(
+                      backgroundColor: const Color(0xFF145BCA),
+                      foregroundColor: Colors.white,
+                      minimumSize: const Size.fromHeight(44),
+                      shape: RoundedRectangleBorder(
+                        borderRadius: BorderRadius.circular(10),
+                      ),
                     ),
+                    key: const ValueKey('private-sign-in-submit'),
+                    onPressed: _busy || _confirming ? null : _submit,
+                    icon:
+                        _busy
+                            ? const SizedBox.square(
+                              dimension: 16,
+                              child: CircularProgressIndicator(strokeWidth: 2),
+                            )
+                            : const Icon(Icons.arrow_forward_rounded, size: 18),
+                    label: Text(translate(_busy ? 'Waiting' : 'Login')),
                   ),
                 ],
               ),

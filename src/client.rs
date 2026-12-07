@@ -5490,6 +5490,9 @@ pub mod peer_online {
         let mut socket = match create_online_stream().await {
             Ok(s) => s,
             Err(e) => {
+                if crate::common::private_server_enabled() {
+                    return Err(e);
+                }
                 log::debug!("Failed to create peers online stream, {e}");
                 return Ok((vec![], ids.clone()));
             }
@@ -5499,6 +5502,9 @@ pub mod peer_online {
         // we may face the following error:
         // An established connection was aborted by the software in your host machine. (os error 10053)
         if let Err(e) = socket.send(&msg_out).await {
+            if crate::common::private_server_enabled() {
+                return Err(e.into());
+            }
             log::debug!("Failed to send peers online states query, {e}");
             return Ok((vec![], ids.clone()));
         }

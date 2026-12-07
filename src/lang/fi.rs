@@ -841,5 +841,10 @@ pub static ref T: std::collections::HashMap<&'static str, &'static str> =
         ("account-server-unreachable-tip", ""),
         ("account-server-not-https-tip", ""),
         ("two-finger-move-touch-tip", ""),
+        ("Online", ""),
+        ("Offline", ""),
+        ("Status unknown", ""),
+        ("Connect by ID", ""),
+        ("Confirm sign-in", ""),
     ].iter().cloned().collect();
 }

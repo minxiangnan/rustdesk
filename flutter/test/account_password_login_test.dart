@@ -20,6 +20,7 @@ class _Binding extends Fake implements RustdeskImpl {
   String? logoutAuthorization;
   bool privateClient = false;
   String? deviceListAuthorization;
+  int loginRequests = 0;
   static const account = 'alice@example.test';
   static const api = 'https://$privateServerHost:8443';
 
@@ -110,6 +111,7 @@ class _Binding extends Fake implements RustdeskImpl {
     } else if (privateClient) {
       expectSync(Uri.parse(url).host, privateServerHost);
       if (path == '/api/login') {
+        loginRequests++;
         expectSync(jsonDecode(body!)['id'], '123456789');
       }
       if (path == '/api/peers') {
@@ -231,8 +233,9 @@ void main() {
     await tester.pumpAndSettle();
   });
 
-  testWidgets('private sign-in opens and syncs the same-account device tab',
-      (tester) async {
+  testWidgets('private sign-in requires confirmation before syncing devices', (
+    tester,
+  ) async {
     binding.privateClient = true;
     addTearDown(() async {
       binding.privateClient = false;
@@ -251,12 +254,45 @@ void main() {
         find.widgetWithText(TextField, 'Server')).readOnly, isTrue);
 
     await tester.enterText(
-        find.widgetWithText(TextField, 'Username'), _Binding.account);
-    await tester.enterText(
-        find.widgetWithText(TextField, 'Password'), 'test-password');
-    await tester.tap(find.widgetWithText(FilledButton, 'Login'));
+      find.widgetWithText(TextField, 'Username'),
+      _Binding.account,
+    );
+    final password = find.widgetWithText(TextField, 'Password');
+    await tester.enterText(password, 'test-password');
+    final submit = find.byKey(const ValueKey('private-sign-in-submit'));
+    final previousRequests = binding.loginRequests;
+    await tester.tap(submit);
+    await tester.pumpAndSettle();
+    final dialog = find.byType(AlertDialog);
+    expect(
+      find.descendant(of: dialog, matching: find.text(_Binding.api)),
+      findsOneWidget,
+    );
+    expect(
+      find.descendant(of: dialog, matching: find.text(_Binding.account)),
+      findsOneWidget,
+    );
+    expect(
+      find.descendant(of: dialog, matching: find.text('test-password')),
+      findsNothing,
+    );
+    expect(binding.loginRequests, previousRequests);
+
+    await tester.tap(find.text('Cancel'));
+    await tester.pumpAndSettle();
+    expect(dialog, findsNothing);
+    expect(
+      tester.widget<TextField>(password).controller?.text,
+      'test-password',
+    );
+    expect(binding.loginRequests, previousRequests);
+
+    await tester.tap(submit);
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Confirm sign-in'));
     await tester.pumpAndSettle();
 
+    expect(binding.loginRequests, previousRequests + 1);
     expect(gFFI.userModel.sessionVerified.value, isTrue);
     expect(tabs.currentTab, PeerTabIndex.group.index);
     expect(tabs.visibleEnabledOrderedIndexs, contains(PeerTabIndex.group.index));

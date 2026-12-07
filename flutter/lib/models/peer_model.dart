@@ -182,14 +182,14 @@ class Peers extends ChangeNotifier {
   List<String> restPeerIds = List.empty(growable: true);
   final GetInitPeers? getInitPeers;
   UpdateEvent event = UpdateEvent.load;
-  static const _cbQueryOnlines = 'callback_query_onlines';
+  static const queryOnlinesEvent = 'callback_query_onlines';
 
   Peers(
       {required this.name,
       required this.getInitPeers,
       required this.loadEvent}) {
     peers = getInitPeers?.call() ?? [];
-    platformFFI.registerEventHandler(_cbQueryOnlines, name, (evt) async {
+    platformFFI.registerEventHandler(queryOnlinesEvent, name, (evt) async {
       _updateOnlineState(evt);
     });
     platformFFI.registerEventHandler(loadEvent, name, (evt) async {
@@ -199,7 +199,7 @@ class Peers extends ChangeNotifier {
 
   @override
   void dispose() {
-    platformFFI.unregisterEventHandler(_cbQueryOnlines, name);
+    platformFFI.unregisterEventHandler(queryOnlinesEvent, name);
     platformFFI.unregisterEventHandler(loadEvent, name);
     super.dispose();
   }

@@ -24,6 +24,130 @@ import '../../common/widgets/autocomplete.dart';
 import '../../models/platform_model.dart';
 import '../../desktop/widgets/material_mod_popup_menu.dart' as mod_menu;
 
+const _onlineBlue = Color(0xFF145BCA);
+
+Color _presenceBlue(BuildContext context) =>
+    Theme.of(context).brightness == Brightness.dark
+        ? const Color(0xFF91BFFF)
+        : _onlineBlue;
+
+class _PrivateDeviceRow extends StatelessWidget {
+  const _PrivateDeviceRow({
+    required this.peer,
+    required this.isLocal,
+    required this.online,
+    this.onConnect,
+  });
+
+  final Peer peer;
+  final bool isLocal;
+  final bool? online;
+  final VoidCallback? onConnect;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final colors = theme.colorScheme;
+    final statusColor =
+        online == true ? _presenceBlue(context) : colors.onSurfaceVariant;
+    final id = formatID(peer.id);
+    final name = peer.hostname.trim();
+    final deviceIcon = switch (peer.platform.toLowerCase()) {
+      'android' || 'ios' => Icons.smartphone_rounded,
+      'macos' => Icons.laptop_mac_rounded,
+      _ => Icons.computer_outlined,
+    };
+    return Container(
+      padding: const EdgeInsets.all(12),
+      decoration: BoxDecoration(
+        color: colors.surface,
+        border: Border.all(color: theme.dividerColor),
+        borderRadius: BorderRadius.circular(12),
+      ),
+      child: Row(
+        children: [
+          Container(
+            width: 44,
+            height: 44,
+            decoration: BoxDecoration(
+              color: statusColor.withOpacity(0.10),
+              borderRadius: BorderRadius.circular(10),
+            ),
+            child: Icon(deviceIcon, color: statusColor, size: 22),
+          ),
+          const SizedBox(width: 12),
+          Expanded(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(
+                  name.isEmpty ? id : name,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: theme.textTheme.titleSmall?.copyWith(
+                    fontWeight: FontWeight.w600,
+                  ),
+                ),
+                if (name.isNotEmpty)
+                  Text(
+                    id,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: theme.textTheme.bodySmall?.copyWith(
+                      color: colors.onSurfaceVariant,
+                    ),
+                  ),
+                const SizedBox(height: 6),
+                Wrap(
+                  spacing: 8,
+                  runSpacing: 4,
+                  crossAxisAlignment: WrapCrossAlignment.center,
+                  children: [
+                    Container(
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 8,
+                        vertical: 3,
+                      ),
+                      decoration: BoxDecoration(
+                        color: statusColor.withOpacity(0.10),
+                        borderRadius: BorderRadius.circular(12),
+                      ),
+                      child: Text(
+                        translate(switch (online) {
+                          true => 'Online',
+                          false => 'Offline',
+                          null => 'Status unknown',
+                        }),
+                        style: theme.textTheme.labelSmall?.copyWith(
+                          color: statusColor,
+                        ),
+                      ),
+                    ),
+                    if (isLocal)
+                      Text(
+                        translate('private-this-device'),
+                        style: theme.textTheme.labelSmall?.copyWith(
+                          color: colors.onSurfaceVariant,
+                        ),
+                      ),
+                  ],
+                ),
+              ],
+            ),
+          ),
+          if (onConnect != null) ...[
+            const SizedBox(width: 8),
+            OutlinedButton(
+              onPressed: onConnect,
+              child: Text(translate('Connect')),
+            ),
+          ],
+        ],
+      ),
+    );
+  }
+}
+
 class OnlineStatusWidget extends StatefulWidget {
   const OnlineStatusWidget({Key? key, this.onSvcStatusChanged})
       : super(key: key);
@@ -120,7 +244,9 @@ class _OnlineStatusWidgetState extends State<OnlineStatusWidget> {
                         stateGlobal.svcStatus.value == SvcStatus.connecting
                     ? kColorWarn
                     : (stateGlobal.svcStatus.value == SvcStatus.ready
-                        ? Color.fromARGB(255, 50, 190, 166)
+                        ? (privateNetworkEnabled
+                            ? _presenceBlue(context)
+                            : const Color(0xFF32BEA6))
                         : Color.fromARGB(255, 224, 79, 95)),
               ),
             ).marginSymmetric(horizontal: em),
@@ -216,10 +342,69 @@ class _ConnectionPageState extends State<ConnectionPage>
   Iterable<Peer> _autocompleteOpts = [];
 
   final _menuOpen = false.obs;
+  static const _presenceListener = 'private-device-presence';
+  final _devicePresence = <String, ({bool online, DateTime receivedAt})>{};
+  Timer? _presenceTimer;
+  late final bool _private;
+
+  void _queryDevicePresence() {
+    if (!mounted || isWindowMinimized) return;
+    final localId = trimID(gFFI.serverModel.serverId.text);
+    final ids = gFFI.groupModel.peersModel.peers
+        .map((peer) => peer.id)
+        .where((id) => id != localId)
+        .toList(growable: false);
+    if (ids.isNotEmpty) unawaited(bind.queryOnlines(ids: ids));
+  }
+
+  void _onDeviceDirectoryChanged() {
+    final directory = gFFI.groupModel.peersModel;
+    if (directory.event != UpdateEvent.load) return;
+    final ids = directory.peers.map((peer) => peer.id).toSet();
+    _devicePresence.removeWhere((id, _) => !ids.contains(id));
+    _queryDevicePresence();
+  }
+
+  Future<void> _onDevicePresence(Map<String, dynamic> event) async {
+    if (!mounted) return;
+    final ids = gFFI.groupModel.peersModel.peers.map((peer) => peer.id).toSet();
+    final now = DateTime.now();
+    var changed = false;
+    for (final (field, online) in [('onlines', true), ('offlines', false)]) {
+      final reply = event[field];
+      if (reply is! String) continue;
+      for (final id in reply.split(',')) {
+        if (id.isEmpty || !ids.contains(id)) continue;
+        changed |= _devicePresence[id]?.online != online;
+        _devicePresence[id] = (online: online, receivedAt: now);
+      }
+    }
+    if (changed) setState(() {});
+  }
 
   @override
   void initState() {
     super.initState();
+    _private = privateNetworkEnabled;
+    if (_private) {
+      platformFFI.registerEventHandler(
+        Peers.queryOnlinesEvent,
+        _presenceListener,
+        _onDevicePresence,
+      );
+      gFFI.groupModel.peersModel.addListener(_onDeviceDirectoryChanged);
+      _presenceTimer = Timer.periodic(const Duration(seconds: 6), (_) {
+        _queryDevicePresence();
+        final count = _devicePresence.length;
+        final now = DateTime.now();
+        _devicePresence.removeWhere(
+          (_, entry) =>
+              now.difference(entry.receivedAt) >= const Duration(seconds: 18),
+        );
+        if (_devicePresence.length != count) setState(() {});
+      });
+      _queryDevicePresence();
+    }
     _allPeersLoader.init(setState);
     _idFocusNode.addListener(onFocusChanged);
     if (_idController.text.isEmpty) {
@@ -239,6 +424,14 @@ class _ConnectionPageState extends State<ConnectionPage>
 
   @override
   void dispose() {
+    if (_private) {
+      _presenceTimer?.cancel();
+      platformFFI.unregisterEventHandler(
+        Peers.queryOnlinesEvent,
+        _presenceListener,
+      );
+      gFFI.groupModel.peersModel.removeListener(_onDeviceDirectoryChanged);
+    }
     _idController.dispose();
     windowManager.removeListener(this);
     _allPeersLoader.clear();
@@ -305,7 +498,7 @@ class _ConnectionPageState extends State<ConnectionPage>
   @override
   Widget build(BuildContext context) {
     final isOutgoingOnly = bind.isOutgoingOnly();
-    if (privateNetworkEnabled) {
+    if (_private) {
       return Column(
         children: [
           Expanded(child: _buildPrivateDevices(context)),
@@ -339,23 +532,39 @@ class _ConnectionPageState extends State<ConnectionPage>
     final theme = Theme.of(context);
     final directory = gFFI.groupModel;
     final peers = directory.peersModel;
-    final localId = gFFI.serverModel.serverId.text.replaceAll(' ', '');
     return Padding(
-      padding: const EdgeInsets.fromLTRB(24, 22, 24, 12),
+      padding: const EdgeInsets.fromLTRB(24, 24, 24, 12),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
           Row(
             children: [
               Expanded(
-                child: Text(translate('Accessible devices'),
-                    style: theme.textTheme.headlineSmall),
+                child: Text(
+                  translate('Accessible devices'),
+                  style: theme.textTheme.headlineSmall?.copyWith(
+                    fontWeight: FontWeight.w600,
+                  ),
+                ),
               ),
-              Obx(() => IconButton(
-                    tooltip: translate('private-refresh-devices'),
-                    onPressed: directory.groupLoading.value ? null : () => directory.pull(),
-                    icon: const Icon(Icons.refresh),
-                  )),
+              Obx(() {
+                final loading = directory.groupLoading.value;
+                final refresh = translate('private-refresh-devices');
+                return Tooltip(
+                  message: refresh,
+                  child: OutlinedButton.icon(
+                    onPressed: loading ? null : () => directory.pull(),
+                    icon:
+                        loading
+                            ? const SizedBox.square(
+                              dimension: 14,
+                              child: CircularProgressIndicator(strokeWidth: 2),
+                            )
+                            : const Icon(Icons.refresh, size: 18),
+                    label: Text(refresh),
+                  ),
+                );
+              }),
             ],
           ),
           const SizedBox(height: 12),
@@ -363,58 +572,85 @@ class _ConnectionPageState extends State<ConnectionPage>
             child: Obx(() {
               final loading = directory.groupLoading.value;
               final error = directory.groupLoadError.value;
+              final localOnline =
+                  Get.find<RxBool>(tag: 'stop-service').value
+                      ? false
+                      : switch (stateGlobal.svcStatus.value) {
+                        SvcStatus.ready => true,
+                        SvcStatus.connecting => null,
+                        SvcStatus.notReady => false,
+                      };
+              final localIdNotifier = gFFI.serverModel.serverId;
               return ListenableBuilder(
-                listenable: peers,
+                listenable: Listenable.merge([peers, localIdNotifier]),
                 builder: (context, _) {
-                  if (peers.peers.isEmpty) {
-                    return Center(
-                      child: loading
-                          ? const CircularProgressIndicator()
-                          : Text(error.isEmpty
-                              ? translate('private-devices-empty')
-                              : error),
-                    );
-                  }
+                  final localId = trimID(localIdNotifier.text);
+                  final empty = peers.peers.isEmpty;
+                  final showMessage = error.isNotEmpty || (empty && !loading);
                   return ListView.separated(
-                    itemCount: peers.peers.length,
+                    itemCount: peers.peers.length + (showMessage ? 2 : 1),
                     separatorBuilder: (_, __) => const SizedBox(height: 8),
                     itemBuilder: (context, index) {
-                      final peer = peers.peers[index];
+                      if (showMessage && index == 0) {
+                        return Padding(
+                          padding: const EdgeInsets.symmetric(vertical: 12),
+                          child: Text(
+                            error.isEmpty
+                                ? translate('private-devices-empty')
+                                : error,
+                            style: theme.textTheme.bodyMedium?.copyWith(
+                              color:
+                                  error.isEmpty
+                                      ? theme.colorScheme.onSurfaceVariant
+                                      : theme.colorScheme.error,
+                            ),
+                          ),
+                        );
+                      }
+                      final peerIndex = index - (showMessage ? 1 : 0);
+                      if (peerIndex == peers.peers.length) {
+                        return ExpansionTile(
+                          key: const PageStorageKey('private-connect-by-id'),
+                          tilePadding: EdgeInsets.zero,
+                          leading: const Icon(
+                            Icons.keyboard_outlined,
+                            size: 20,
+                          ),
+                          title: Text(translate('Connect by ID')),
+                          children: [
+                            Align(
+                              alignment: Alignment.centerLeft,
+                              child: _buildRemoteIDTextField(
+                                context,
+                                showTitle: false,
+                              ),
+                            ),
+                          ],
+                        );
+                      }
+                      final peer = peers.peers[peerIndex];
                       final isLocal = peer.id == localId;
-                      return Material(
-                        color: theme.colorScheme.surface,
-                        shape: RoundedRectangleBorder(
-                          borderRadius: BorderRadius.circular(12),
-                          side: BorderSide(color: theme.dividerColor),
-                        ),
-                        child: ListTile(
-                          leading: const Icon(Icons.computer_outlined),
-                          title: Text(peer.hostname.isEmpty ? peer.id : peer.hostname,
-                              maxLines: 1, overflow: TextOverflow.ellipsis),
-                          subtitle: Text(peer.id),
-                          trailing: isLocal
-                              ? Text(translate('private-this-device'))
-                              : OutlinedButton(
-                                  onPressed: () => connectInPeerTab(context, peer, PeerTabIndex.group),
-                                  child: Text(translate('Connect')),
+                      return _PrivateDeviceRow(
+                        peer: peer,
+                        isLocal: isLocal,
+                        online:
+                            isLocal
+                                ? localOnline
+                                : _devicePresence[peer.id]?.online,
+                        onConnect:
+                            isLocal
+                                ? null
+                                : () => connectInPeerTab(
+                                  context,
+                                  peer,
+                                  PeerTabIndex.group,
                                 ),
-                        ),
                       );
                     },
                   );
                 },
               );
             }),
-          ),
-          ExpansionTile(
-            tilePadding: EdgeInsets.zero,
-            title: Text(translate('Control Remote Desktop')),
-            children: [
-              Align(
-                alignment: Alignment.centerLeft,
-                child: _buildRemoteIDTextField(context, showTitle: false),
-              ),
-            ],
           ),
         ],
       ),
