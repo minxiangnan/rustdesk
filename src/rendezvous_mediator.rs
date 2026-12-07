@@ -320,6 +320,13 @@ async fn adopt_lan_udp(
     Some((socket, addr, lan))
 }
 
+pub(crate) fn private_registration_ready() -> bool {
+    crate::common::private_server_enabled()
+        && !Config::get_option(crate::account_trust::OPTION_TOKEN).is_empty()
+        && !Config::get_option("custom-rendezvous-server").is_empty()
+        && !Config::get_option("key").is_empty()
+}
+
 impl RendezvousMediator {
     pub fn restart() {
         SHOULD_EXIT.store(true, Ordering::SeqCst);
@@ -364,10 +371,7 @@ impl RendezvousMediator {
             let timeout = Arc::new(RwLock::new(CONNECT_TIMEOUT));
             let conn_start_time = Instant::now();
             *SOLVING_PK_MISMATCH.lock().await = "".to_owned();
-            if (!crate::common::private_server_enabled()
-                || (crate::account_trust::signed_in()
-                    && !Config::get_option("custom-rendezvous-server").is_empty()
-                    && !Config::get_option("key").is_empty()))
+            if (!crate::common::private_server_enabled() || private_registration_ready())
                 && !config::option2bool("stop-service", &Config::get_option("stop-service"))
                 && !crate::platform::installing_service()
             {

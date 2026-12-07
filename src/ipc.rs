@@ -815,6 +815,7 @@ pub async fn new_listener(postfix: &str) -> ResultType<Incoming> {
 pub struct CheckIfRestart {
     stop_service: String,
     rendezvous_servers: Vec<String>,
+    private_registration_ready: bool,
     audio_input: String,
     voice_call_input: String,
     ws: String,
@@ -828,6 +829,7 @@ impl CheckIfRestart {
         CheckIfRestart {
             stop_service: Config::get_option("stop-service"),
             rendezvous_servers: Config::get_rendezvous_servers(),
+            private_registration_ready: crate::rendezvous_mediator::private_registration_ready(),
             audio_input: Config::get_option("audio-input"),
             voice_call_input: Config::get_option("voice-call-input"),
             ws: Config::get_option(OPTION_ALLOW_WEBSOCKET),
@@ -849,6 +851,8 @@ impl Drop for CheckIfRestart {
         if allow_insecure_tls_fallback_changed
             || self.stop_service != Config::get_option("stop-service")
             || self.rendezvous_servers != Config::get_rendezvous_servers()
+            || self.private_registration_ready
+                != crate::rendezvous_mediator::private_registration_ready()
             || self.ws != Config::get_option(OPTION_ALLOW_WEBSOCKET)
             || self.disable_udp != Config::get_option(keys::OPTION_DISABLE_UDP)
             || self.api_server != Config::get_option("api-server")

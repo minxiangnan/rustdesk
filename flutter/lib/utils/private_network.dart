@@ -32,3 +32,6 @@ Future<bool> launchUrlString(String url) async {
   final uri = Uri.tryParse(url);
   return uri != null && await launchUrl(uri);
 }
+
+Future<bool> openScreenRecordingSettings() => launcher.launchUrl(Uri.parse(
+    'x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture'));

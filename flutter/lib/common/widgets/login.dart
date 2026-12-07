@@ -698,6 +698,171 @@ class LoginWidgetUserPass extends StatelessWidget {
   }
 }
 
+class PrivateSignInPage extends StatefulWidget {
+  const PrivateSignInPage({super.key});
+
+  @override
+  State<PrivateSignInPage> createState() => _PrivateSignInPageState();
+}
+
+class _PrivateSignInPageState extends State<PrivateSignInPage> {
+  final _formKey = GlobalKey<FormState>();
+  late final TextEditingController _username;
+  final _password = TextEditingController();
+  final _server = TextEditingController(text: 'https://$privateServerHost:8443');
+  bool _busy = false;
+  bool _hidePassword = true;
+  String? _error;
+
+  @override
+  void initState() {
+    super.initState();
+    _username = TextEditingController(text: UserModel.getLocalUserInfo()?['name'] ?? '');
+  }
+
+  @override
+  void dispose() {
+    _server.dispose();
+    _username.dispose();
+    _password.dispose();
+    super.dispose();
+  }
+
+  Future<void> _submit() async {
+    if (_busy || !_formKey.currentState!.validate()) return;
+    setState(() {
+      _busy = true;
+      _error = null;
+    });
+    final user = gFFI.userModel;
+    try {
+      final response = await user.login(LoginRequest(
+        username: _username.text.trim(),
+        password: _password.text,
+        id: await bind.mainGetMyId(),
+        uuid: await bind.mainGetUuid(),
+        autoLogin: true,
+        type: HttpType.kAuthReqTypeAccount,
+      ));
+      if (!mounted) return;
+      if (response.type == HttpType.kAuthResTypeEmailCheck) {
+        await verificationCodeDialog(
+          response.user,
+          response.secret,
+          response.tfa_type != HttpType.kAuthResTypeTfaCheck,
+        );
+      } else if (response.type == HttpType.kAuthResTypeToken &&
+          response.access_token?.isNotEmpty == true) {
+        await bind.mainSetLocalOption(
+            key: 'access_token', value: response.access_token!);
+        _password.clear();
+        await user.refreshCurrentUser();
+      } else {
+        _error = translate('Login Error');
+      }
+    } on RequestException catch (error) {
+      _error = translate(error.cause.isEmpty ? 'Login Error' : error.cause);
+    } catch (error) {
+      debugPrint('Private sign-in failed: $error');
+      _error = translate('network_error_tip');
+    } finally {
+      if (mounted) setState(() => _busy = false);
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    return Scaffold(
+      body: Center(
+        child: SingleChildScrollView(
+          padding: const EdgeInsets.all(24),
+          child: Container(
+            constraints: const BoxConstraints(maxWidth: 420),
+            padding: const EdgeInsets.all(30),
+            decoration: BoxDecoration(
+              color: theme.colorScheme.surface,
+              borderRadius: BorderRadius.circular(18),
+              border: Border.all(color: theme.dividerColor),
+            ),
+            child: Form(
+              key: _formKey,
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  Text(translate('Login'), style: theme.textTheme.headlineSmall),
+                  const SizedBox(height: 24),
+                  TextFormField(
+                    controller: _server,
+                    readOnly: true,
+                    decoration: InputDecoration(
+                      labelText: translate('Server'),
+                      prefixIcon: const Icon(Icons.dns_outlined),
+                    ),
+                  ),
+                  const SizedBox(height: 14),
+                  TextFormField(
+                    controller: _username,
+                    enabled: !_busy,
+                    autofocus: true,
+                    textInputAction: TextInputAction.next,
+                    keyboardType: TextInputType.emailAddress,
+                    decoration: InputDecoration(
+                      labelText: translate('Username'),
+                      prefixIcon: const Icon(Icons.person_outline),
+                    ),
+                    validator: (value) => value!.trim().isEmpty
+                        ? translate('Username missed')
+                        : null,
+                  ),
+                  const SizedBox(height: 14),
+                  TextFormField(
+                    controller: _password,
+                    enabled: !_busy,
+                    obscureText: _hidePassword,
+                    onFieldSubmitted: (_) => _submit(),
+                    decoration: InputDecoration(
+                      labelText: translate('Password'),
+                      prefixIcon: const Icon(Icons.lock_outline),
+                      suffixIcon: IconButton(
+                        onPressed: () => setState(() => _hidePassword = !_hidePassword),
+                        icon: Icon(_hidePassword ? Icons.visibility_off : Icons.visibility),
+                      ),
+                    ),
+                    validator: (value) => value!.isEmpty ? translate('Password missed') : null,
+                  ),
+                  const SizedBox(height: 20),
+                  Obx(() {
+                    final networkError = gFFI.userModel.networkError.value;
+                    final message = _error ??
+                        (networkError.isEmpty
+                            ? ''
+                            : translate('private-account-sync-failed'));
+                    return message.isEmpty
+                        ? const SizedBox.shrink()
+                        : Padding(
+                            padding: const EdgeInsets.only(bottom: 12),
+                            child: Text(message, style: TextStyle(color: theme.colorScheme.error)),
+                          );
+                  }),
+                  FilledButton(
+                    onPressed: _busy ? null : _submit,
+                    child: Padding(
+                      padding: const EdgeInsets.symmetric(vertical: 9),
+                      child: Text(translate(_busy ? 'Waiting' : 'Login')),
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
 const kAuthReqTypeOidc = 'oidc/';
 
 Future<bool?>? _activeLoginDialog;

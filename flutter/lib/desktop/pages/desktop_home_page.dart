@@ -43,7 +43,7 @@ class DesktopAccountPanel extends StatelessWidget {
     return Obx(() {
       final signedIn = user.sessionVerified.value;
       return Padding(
-        padding: const EdgeInsets.fromLTRB(20, 12, 16, 0),
+        padding: const EdgeInsets.fromLTRB(20, 18, 16, 4),
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
@@ -51,6 +51,8 @@ class DesktopAccountPanel extends StatelessWidget {
               Text(
                 user.accountLabelWithHandle,
                 style: Theme.of(context).textTheme.bodySmall,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
               ),
             Align(
               alignment: Alignment.centerLeft,
@@ -123,9 +125,16 @@ class _DesktopHomePageState extends State<DesktopHomePage>
         alignment: Alignment.center,
         child: loadLogo(),
       ),
-      buildTip(context),
+      if (privateNetworkEnabled)
+        Align(
+          alignment: Alignment.centerLeft,
+          child: Text(translate('Your Desktop'),
+              style: Theme.of(context).textTheme.titleMedium),
+        ).marginOnly(left: 20, top: 18, bottom: 14)
+      else
+        buildTip(context),
       if (!isOutgoingOnly) buildIDBoard(context),
-      if (!isOutgoingOnly) buildPasswordBoard(context),
+      if (!isOutgoingOnly && !privateNetworkEnabled) buildPasswordBoard(context),
       if (privateNetworkEnabled) const DesktopAccountPanel(),
       FutureBuilder<Widget>(
         future: Future.value(
@@ -523,6 +532,26 @@ class _DesktopHomePageState extends State<DesktopHomePage>
     } else if (isMacOS) {
       final isOutgoingOnly = bind.isOutgoingOnly();
       if (!(isOutgoingOnly || bind.mainIsCanScreenRecording(prompt: false))) {
+        if (privateNetworkEnabled) {
+          return Padding(
+            padding: const EdgeInsets.fromLTRB(20, 16, 16, 0),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(translate('private-screen-recording-required'),
+                    style: Theme.of(context).textTheme.bodySmall),
+                TextButton(
+                  onPressed: () {
+                    bind.mainIsCanScreenRecording(prompt: true);
+                    watchIsCanScreenRecording = true;
+                    openScreenRecordingSettings();
+                  },
+                  child: Text(translate('Configure')),
+                ),
+              ],
+            ),
+          );
+        }
         return buildInstallCard("Permissions", "config_screen", "Configure",
             () async {
           bind.mainIsCanScreenRecording(prompt: true);

@@ -7,6 +7,8 @@ import 'dart:math';
 import 'package:flutter/material.dart';
 import 'package:flutter_hbb/common/widgets/connection_page_title.dart';
 import 'package:flutter_hbb/consts.dart';
+import 'package:flutter_hbb/common/widgets/peer_card.dart';
+import 'package:flutter_hbb/models/peer_tab_model.dart';
 import 'package:flutter_hbb/desktop/widgets/popup_menu.dart';
 import 'package:flutter_hbb/models/state_model.dart';
 import 'package:get/get.dart';
@@ -158,7 +160,9 @@ class _OnlineStatusWidgetState extends State<OnlineStatusWidget> {
           : stateGlobal.svcStatus.value == SvcStatus.connecting
               ? translate("connecting_status")
               : stateGlobal.svcStatus.value == SvcStatus.notReady
-                  ? translate("not_ready_status")
+                  ? translate(privateNetworkEnabled
+                      ? 'private-rendezvous-offline'
+                      : 'not_ready_status')
                   : translate('Ready'),
       style: TextStyle(fontSize: em),
     );
@@ -301,6 +305,15 @@ class _ConnectionPageState extends State<ConnectionPage>
   @override
   Widget build(BuildContext context) {
     final isOutgoingOnly = bind.isOutgoingOnly();
+    if (privateNetworkEnabled) {
+      return Column(
+        children: [
+          Expanded(child: _buildPrivateDevices(context)),
+          if (!isOutgoingOnly) const Divider(height: 1),
+          if (!isOutgoingOnly) const OnlineStatusWidget(),
+        ],
+      );
+    }
     return Column(
       children: [
         Expanded(
@@ -319,6 +332,92 @@ class _ConnectionPageState extends State<ConnectionPage>
         if (!isOutgoingOnly) const Divider(height: 1),
         if (!isOutgoingOnly) OnlineStatusWidget()
       ],
+    );
+  }
+
+  Widget _buildPrivateDevices(BuildContext context) {
+    final theme = Theme.of(context);
+    final directory = gFFI.groupModel;
+    final peers = directory.peersModel;
+    final localId = gFFI.serverModel.serverId.text.replaceAll(' ', '');
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(24, 22, 24, 12),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          Row(
+            children: [
+              Expanded(
+                child: Text(translate('Accessible devices'),
+                    style: theme.textTheme.headlineSmall),
+              ),
+              Obx(() => IconButton(
+                    tooltip: translate('private-refresh-devices'),
+                    onPressed: directory.groupLoading.value ? null : () => directory.pull(),
+                    icon: const Icon(Icons.refresh),
+                  )),
+            ],
+          ),
+          const SizedBox(height: 12),
+          Expanded(
+            child: Obx(() {
+              final loading = directory.groupLoading.value;
+              final error = directory.groupLoadError.value;
+              return ListenableBuilder(
+                listenable: peers,
+                builder: (context, _) {
+                  if (peers.peers.isEmpty) {
+                    return Center(
+                      child: loading
+                          ? const CircularProgressIndicator()
+                          : Text(error.isEmpty
+                              ? translate('private-devices-empty')
+                              : error),
+                    );
+                  }
+                  return ListView.separated(
+                    itemCount: peers.peers.length,
+                    separatorBuilder: (_, __) => const SizedBox(height: 8),
+                    itemBuilder: (context, index) {
+                      final peer = peers.peers[index];
+                      final isLocal = peer.id == localId;
+                      return Material(
+                        color: theme.colorScheme.surface,
+                        shape: RoundedRectangleBorder(
+                          borderRadius: BorderRadius.circular(12),
+                          side: BorderSide(color: theme.dividerColor),
+                        ),
+                        child: ListTile(
+                          leading: const Icon(Icons.computer_outlined),
+                          title: Text(peer.hostname.isEmpty ? peer.id : peer.hostname,
+                              maxLines: 1, overflow: TextOverflow.ellipsis),
+                          subtitle: Text(peer.id),
+                          trailing: isLocal
+                              ? Text(translate('private-this-device'))
+                              : OutlinedButton(
+                                  onPressed: () => connectInPeerTab(context, peer, PeerTabIndex.group),
+                                  child: Text(translate('Connect')),
+                                ),
+                        ),
+                      );
+                    },
+                  );
+                },
+              );
+            }),
+          ),
+          ExpansionTile(
+            tilePadding: EdgeInsets.zero,
+            title: Text(translate('Control Remote Desktop')),
+            children: [
+              Align(
+                alignment: Alignment.centerLeft,
+                child: _buildRemoteIDTextField(context, showTitle: false),
+              ),
+            ],
+          ),
+        ],
+      ),
     );
   }
 
@@ -372,7 +471,7 @@ class _ConnectionPageState extends State<ConnectionPage>
 
   /// UI for the remote ID TextField.
   /// Search for a peer.
-  Widget _buildRemoteIDTextField(BuildContext context) {
+  Widget _buildRemoteIDTextField(BuildContext context, {bool showTitle = true}) {
     var w = Container(
       width: 320 + 20 * 2,
       padding: const EdgeInsets.fromLTRB(20, 24, 20, 22),
@@ -382,7 +481,7 @@ class _ConnectionPageState extends State<ConnectionPage>
       child: Ink(
         child: Column(
           children: [
-            getConnectionPageTitle(context, false).marginOnly(bottom: 15),
+            if (showTitle) getConnectionPageTitle(context, false).marginOnly(bottom: 15),
             Row(
               children: [
                 Expanded(

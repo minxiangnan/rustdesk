@@ -241,13 +241,20 @@ void main() {
     final tabs = gFFI.peerTabModel;
     tabs.setCurrentTab(PeerTabIndex.recent.index);
     tabs.setTabVisible(PeerTabIndex.group.index, false);
-    await openLogin(tester);
+    await tester.pumpWidget(MaterialApp(
+      navigatorKey: globalKey,
+      home: const PrivateSignInPage(),
+    ));
+    await tester.pumpAndSettle();
+    expect(find.text(_Binding.api), findsOneWidget);
+    expect(tester.widget<TextField>(
+        find.widgetWithText(TextField, 'Server')).readOnly, isTrue);
 
     await tester.enterText(
         find.widgetWithText(TextField, 'Username'), _Binding.account);
     await tester.enterText(
         find.widgetWithText(TextField, 'Password'), 'test-password');
-    await tester.tap(find.widgetWithText(ElevatedButton, 'Login'));
+    await tester.tap(find.widgetWithText(FilledButton, 'Login'));
     await tester.pumpAndSettle();
 
     expect(gFFI.userModel.sessionVerified.value, isTrue);

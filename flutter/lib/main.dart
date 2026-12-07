@@ -505,26 +505,7 @@ class _AppState extends State<App> with WidgetsBindingObserver {
           themeMode: MyTheme.currentThemeMode(),
           home: Obx(() {
             if (privateNetworkEnabled && !gFFI.userModel.sessionVerified.value) {
-              return Scaffold(
-                body: Center(
-                  child: Column(
-                    mainAxisSize: MainAxisSize.min,
-                    children: [
-                      ElevatedButton(
-                        onPressed: loginDialog,
-                        child: Text(translate('Login')),
-                      ),
-                      if (gFFI.userModel.networkError.isNotEmpty) ...[
-                        Text(gFFI.userModel.networkError.value),
-                        TextButton(
-                          onPressed: gFFI.userModel.refreshCurrentUser,
-                          child: Text(translate('Retry')),
-                        ),
-                      ],
-                    ],
-                  ),
-                ),
-              );
+              return const PrivateSignInPage();
             }
             return isDesktop
                 ? const DesktopTabPage()
