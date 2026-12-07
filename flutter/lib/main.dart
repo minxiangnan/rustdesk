@@ -6,6 +6,7 @@ import 'package:bot_toast/bot_toast.dart';
 import 'package:desktop_multi_window/desktop_multi_window.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
+import 'package:flutter_hbb/common/widgets/login.dart';
 import 'package:flutter_hbb/common/widgets/overlay.dart';
 import 'package:flutter_hbb/desktop/pages/desktop_tab_page.dart';
 import 'package:flutter_hbb/desktop/pages/install_page.dart';
@@ -501,11 +502,33 @@ class _AppState extends State<App> with WidgetsBindingObserver {
           theme: MyTheme.lightTheme,
           darkTheme: MyTheme.darkTheme,
           themeMode: MyTheme.currentThemeMode(),
-          home: isDesktop
-              ? const DesktopTabPage()
-              : isWeb
-                  ? WebHomePage()
-                  : HomePage(),
+          home: Obx(() {
+            if (!gFFI.userModel.sessionVerified.value) {
+              return Scaffold(
+                body: Center(
+                  child: Column(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      ElevatedButton(
+                        onPressed: loginDialog,
+                        child: Text(translate('Login')),
+                      ),
+                      if (gFFI.userModel.networkError.isNotEmpty) ...[
+                        Text(gFFI.userModel.networkError.value),
+                        TextButton(
+                          onPressed: gFFI.userModel.refreshCurrentUser,
+                          child: Text(translate('Retry')),
+                        ),
+                      ],
+                    ],
+                  ),
+                ),
+              );
+            }
+            return isDesktop
+                ? const DesktopTabPage()
+                : isWeb ? WebHomePage() : HomePage();
+          }),
           localizationsDelegates: const [
             GlobalMaterialLocalizations.delegate,
             GlobalWidgetsLocalizations.delegate,

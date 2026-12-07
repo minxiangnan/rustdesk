@@ -364,7 +364,10 @@ impl RendezvousMediator {
             let timeout = Arc::new(RwLock::new(CONNECT_TIMEOUT));
             let conn_start_time = Instant::now();
             *SOLVING_PK_MISMATCH.lock().await = "".to_owned();
-            if !config::option2bool("stop-service", &Config::get_option("stop-service"))
+            if crate::account_trust::signed_in()
+                && !Config::get_option("custom-rendezvous-server").is_empty()
+                && !Config::get_option("key").is_empty()
+                && !config::option2bool("stop-service", &Config::get_option("stop-service"))
                 && !crate::platform::installing_service()
             {
                 let mut futs = Vec::new();

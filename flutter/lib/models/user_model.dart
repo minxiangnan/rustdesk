@@ -9,12 +9,14 @@ import 'package:get/get.dart';
 
 import '../common.dart';
 import '../utils/http_service.dart' as http;
+import 'account_server_config.dart';
 import 'model.dart';
 import 'platform_model.dart';
 
-bool refreshingUser = false;
+String? refreshingToken;
 
 class UserModel {
+  final RxBool sessionVerified = false.obs;
   final RxString userName = ''.obs;
   final RxString displayName = ''.obs;
   final RxString avatar = ''.obs;
@@ -65,9 +67,9 @@ class UserModel {
       'id': await bind.mainGetMyId(),
       'uuid': await bind.mainGetUuid()
     };
-    if (refreshingUser) return;
+    if (refreshingToken == token) return;
     try {
-      refreshingUser = true;
+      refreshingToken = token;
       final http.Response response;
       try {
         response = await http.post(Uri.parse('$url/api/currentUser'),
@@ -80,7 +82,7 @@ class UserModel {
         networkError.value = e.toString();
         rethrow;
       }
-      refreshingUser = false;
+      if (bind.mainGetLocalOption(key: 'access_token') != token) return;
       final status = response.statusCode;
       if (status == 401 || status == 400) {
         reset(resetOther: status == 401);
@@ -96,8 +98,13 @@ class UserModel {
         throw error;
       }
 
+      if (status != 200 || !await applyAccountServerConfig(token)) {
+        throw translate('Invalid server configuration');
+      }
+      if (bind.mainGetLocalOption(key: 'access_token') != token) return;
       final user = UserPayload.fromJson(data);
       _parseAndUpdateUser(user);
+      sessionVerified.value = user.name.isNotEmpty;
     } catch (e) {
       debugPrint('Failed to refreshCurrentUser: $e');
       // Surface failures in the address book / group tabs, which offer a
@@ -108,8 +115,8 @@ class UserModel {
         networkError.value = e.toString();
       }
     } finally {
-      refreshingUser = false;
-      await updateOtherModels();
+      if (refreshingToken == token) refreshingToken = null;
+      if (sessionVerified.value) await updateOtherModels();
     }
   }
 
@@ -136,6 +143,7 @@ class UserModel {
   }
 
   Future<void> reset({bool resetOther = false}) async {
+    sessionVerified.value = false;
     await bind.mainSetLocalOption(key: 'access_token', value: '');
     await bind.mainSetLocalOption(key: 'user_info', value: '');
     if (resetOther) {

@@ -387,6 +387,9 @@ impl Client {
         ),
         (i32, String),
     )> {
+        if !crate::account_trust::signed_in() || peer.contains('@') {
+            bail!("Sign in to your account and use a device ID on this server");
+        }
         debug_assert!(peer == interface.get_id());
         interface.update_direct(None);
         interface.update_received(false);
@@ -4720,7 +4723,10 @@ pub async fn handle_hash(
                     log::warn!("Ignored untrusted switch_uuid");
                 } else {
                     lc.write().unwrap().allow_switch_back_once();
-                    send_switch_login_request(lc.clone(), peer, uuid).await;
+                    if let Err(err) = send_switch_login_request(lc.clone(), peer, uuid).await {
+                        interface.on_error(&err.to_string());
+                        return false;
+                    }
                     lc.write().unwrap().password_source = Default::default();
                     return true;
                 }
@@ -4908,6 +4914,9 @@ async fn send_login(
         crate::account_trust::discard_prefetched(&peer_id);
         String::new()
     };
+    if account_trust_token.is_empty() {
+        bail!("Both devices must be signed in to the same account");
+    }
     lc.write().unwrap().account_trust_token = account_trust_token;
     let msg_out = lc
         .read()
@@ -4975,14 +4984,20 @@ async fn send_switch_login_request(
     lc: Arc<RwLock<LoginConfigHandler>>,
     peer: &mut Stream,
     uuid: Uuid,
-) {
+) -> ResultType<()> {
+    let peer_id = lc.read().unwrap().id.clone();
+    if !peer.is_secured() {
+        bail!("Switching sides requires an encrypted connection");
+    }
+    let token = crate::account_trust::fetch_token(&peer_id).await;
+    if token.is_empty() {
+        bail!("Both devices must be signed in to the same account");
+    }
     let mut msg_out = Message::new();
     msg_out.set_switch_sides_response(SwitchSidesResponse {
         uuid: Bytes::from(uuid.as_bytes().to_vec()),
         lr: hbb_common::protobuf::MessageField::some({
-            // Switching sides is authorized by the uuid above, not by account trust, so no
-            // trust token is requested or carried here.
-            lc.write().unwrap().account_trust_token = String::new();
+            lc.write().unwrap().account_trust_token = token;
             lc.read()
                 .unwrap()
                 .create_login_msg("".to_owned(), "".to_owned(), vec![])
@@ -4991,7 +5006,7 @@ async fn send_switch_login_request(
         }),
         ..Default::default()
     });
-    allow_err!(peer.send(&msg_out).await);
+    peer.send(&msg_out).await
 }
 
 /// Interface for client to send data and commands.

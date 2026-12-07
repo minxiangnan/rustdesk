@@ -1294,6 +1294,9 @@ pub fn get_api_server(api: String, custom: String) -> String {
 }
 
 fn get_api_server_(api: String, custom: String) -> String {
+    if let Some(url) = config::OVERWRITE_SETTINGS.read().unwrap().get("api-server") {
+        return url.clone();
+    }
     #[cfg(windows)]
     if let Ok(lic) = crate::platform::windows::get_license_from_exe_name() {
         if !lic.api.is_empty() {
@@ -2520,6 +2523,15 @@ pub fn rustdesk_interval(i: Interval) -> ThrottledInterval {
 }
 
 pub fn load_custom_client() {
+    // Only the HTTPS account endpoint is fixed. The authenticated client-config
+    // response supplies the actual rendezvous host, relay and signing key.
+    config::OVERWRITE_SETTINGS.write().unwrap().insert(
+        "api-server".into(), "https://rustdesk.cn60.monite.cn:8443".into(),
+    );
+    *config::PROD_RENDEZVOUS_SERVER.write().unwrap() = "127.0.0.1".into();
+    config::BUILTIN_SETTINGS.write().unwrap().insert(
+        keys::OPTION_HIDE_SERVER_SETTINGS.to_owned(), "Y".to_owned(),
+    );
     #[cfg(debug_assertions)]
     if let Ok(data) = std::fs::read_to_string("./custom.txt") {
         read_custom_client(data.trim());

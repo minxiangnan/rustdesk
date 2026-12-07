@@ -1201,7 +1201,18 @@ jobs:
           CREATE_DMG="$(command -v create-dmg)"
           CREATE_DMG="$(readlink -f "$CREATE_DMG")"
           sed -i -e 's/MAXIMUM_UNMOUNTING_ATTEMPTS=3/MAXIMUM_UNMOUNTING_ATTEMPTS=7/' "$CREATE_DMG"
-          create-dmg --icon "RustDesk.app" 200 190 --hide-extension "RustDesk.app" --window-size 800 400 --app-drop-link 600 185 rustdesk-${{ env.VERSION }}-${{ matrix.job.arch }}.dmg ./flutter/build/macos/Build/Products/Release/RustDesk.app
+          app=./flutter/build/macos/Build/Products/Release/RustDesk.app
+          if [[ "${{ inputs.master-packages }}" == "true" ]]; then
+            # The ad-hoc main binary has no team ID to share with the embedded Flutter engine.
+            plist="$RUNNER_TEMP/rustdesk-master.entitlements"
+            codesign -d --entitlements :- "$app" > "$plist"
+            /usr/libexec/PlistBuddy -c 'Set :com.apple.security.cs.disable-library-validation true' "$plist" ||
+              /usr/libexec/PlistBuddy -c 'Add :com.apple.security.cs.disable-library-validation bool true' "$plist"
+            codesign --force --sign - --options runtime --entitlements "$plist" "$app"
+            codesign --verify --deep --strict "$app"
+            "$app/Contents/MacOS/RustDesk" --version
+          fi
+          create-dmg --icon "RustDesk.app" 200 190 --hide-extension "RustDesk.app" --window-size 800 400 --app-drop-link 600 185 rustdesk-${{ env.VERSION }}-${{ matrix.job.arch }}.dmg "$app"
 
       - name: Upload unsigned macOS app
         if: inputs.upload-artifact || inputs.master-packages

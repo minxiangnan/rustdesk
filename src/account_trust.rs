@@ -231,6 +231,10 @@ fn option(key: &str) -> String {
     Config::get_option(key)
 }
 
+pub fn signed_in() -> bool {
+    !option(OPTION_TOKEN).is_empty()
+}
+
 fn trust_enabled() -> bool {
     hbb_common::config::option2bool(OPTION_ENABLE, &option(OPTION_ENABLE))
 }

@@ -50,57 +50,40 @@ String? normalizeAccountServerUrl(String input) {
 
 /// After a sign-in, sets the ID server, relay server and key that the account
 /// server hands out, then checks that this device reaches the ID server and
-/// the relay. Never throws: the sign-in itself has already succeeded.
-Future<void> applyAccountServerConfig() async {
-  if (!accountServerFieldShown()) return;
-  try {
-    await _apply();
-  } catch (e) {
-    debugPrint('account server config: $e');
-  }
-}
-
-Future<void> _apply() async {
+/// the relay when settings change.
+Future<bool> applyAccountServerConfig(String accessToken) async {
+  if (isWeb) return true;
   final api = await bind.mainGetApiServer();
-  final apiUri = Uri.tryParse(api);
-  if (apiUri == null || apiUri.host.isEmpty) return;
-  // The answer decides which servers and key the device trusts.
-  if (!_transportTrusted(apiUri)) {
-    showToast(translate('account-server-not-https-tip'),
-        timeout: const Duration(seconds: 8));
-    return;
-  }
-  final resp = await http
-      .get(Uri.parse('$api/api/client-config'), headers: getHttpHeaders())
-      .timeout(const Duration(seconds: 10));
-  // An account server without this keeps the settings made by hand.
-  if (resp.statusCode != 200) return;
+  final uri = Uri.tryParse(api);
+  if (uri == null || !_transportTrusted(uri)) return false;
+  final resp = await http.get(Uri.parse('$api/api/client-config'), headers: {
+    'Authorization': 'Bearer $accessToken',
+  }).timeout(const Duration(seconds: 10));
+  if (resp.statusCode != 200) return false;
   final body = jsonDecode(utf8.decode(resp.bodyBytes));
-  if (body is! Map) return;
+  if (body is! Map) return false;
   final key = (body['key'] ?? '').toString().trim();
-  // Without the key the device could not register with that hbbs.
-  if (key.isEmpty) return;
-  var host = (body['host'] ?? '').toString().trim();
-  if (host.isEmpty) {
-    host = apiUri.host.contains(':') ? '[${apiUri.host}]' : apiUri.host;
-  }
+  final host = (body['host'] ?? '').toString().trim();
   final relay = (body['relay'] ?? '').toString().trim();
-
+  if (key.isEmpty || host.isEmpty || relay.isEmpty) return false;
   final current = [
     await bind.mainGetOption(key: 'custom-rendezvous-server'),
     await bind.mainGetOption(key: 'relay-server'),
     await bind.mainGetOption(key: 'api-server'),
     await bind.mainGetOption(key: 'key'),
   ];
+  if (bind.mainGetLocalOption(key: 'access_token') != accessToken) return false;
   if (!listEquals(current, [host, relay, api, key])) {
-    await setServerConfig(
+    final applied = await setServerConfig(
         null,
         null,
         ServerConfig(
             idServer: host, relayServer: relay, apiServer: api, key: key));
+    if (!applied) return false;
     showToast(translate('account-server-config-applied-tip'));
+    unawaited(_checkReachable(host, relay));
   }
-  await _checkReachable(host, relay);
+  return true;
 }
 
 /// https, or plain http to this machine or the LAN.

@@ -35,7 +35,7 @@ use hbb_common::{
     },
     futures::{SinkExt, StreamExt},
     get_time, get_version_number,
-    password_security::{self as password, ApproveMode},
+    password_security as password,
     sha2::{Digest, Sha256},
     sleep, timeout,
     tokio::{
@@ -455,6 +455,7 @@ pub struct Connection {
     // For post requests that need to be sent sequentially.
     // eg. post_conn_audit
     tx_post_seq: mpsc::UnboundedSender<(String, Value)>,
+    same_account_verified: bool,
     conn_audit_primary_auth: ConnAuditPrimaryAuth,
     conn_audit_two_factor: ConnAuditTwoFactor,
     // Tracks read job IDs delegated to CM process.
@@ -669,6 +670,7 @@ impl Connection {
             #[cfg(not(any(target_os = "android", target_os = "ios")))]
             terminal_user_token: None,
             terminal_generic_service: None,
+            same_account_verified: false,
             conn_audit_primary_auth: ConnAuditPrimaryAuth::None,
             conn_audit_two_factor: ConnAuditTwoFactor::None,
         };
@@ -761,17 +763,8 @@ impl Connection {
                 }
                 Some(data) = rx_from_cm.recv() => {
                     match data {
-                        ipc::Data::Authorize => {
-                            conn.set_conn_audit_primary_auth(ConnAuditPrimaryAuth::Click);
-                            conn.trusted_device = None;
-                            conn.require_2fa.take();
-                            if !conn.send_logon_response_and_keep_alive().await {
-                                break;
-                            }
-                            if conn.port_forward_socket.is_some() {
-                                break;
-                            }
-                        }
+                        // This distribution exclusively authorizes through the account API.
+                        ipc::Data::Authorize => {}
                         ipc::Data::Close => {
                             conn.chat_unanswered = false; // seen
                             conn.file_transferred = false; //seen
@@ -1889,6 +1882,11 @@ impl Connection {
         if self.authorized {
             return true;
         }
+        if !self.same_account_verified {
+            self.send_login_error("Both devices must be signed in to the same account")
+                .await;
+            return false;
+        }
         if self.require_2fa.is_some() && !self.is_recent_session(true) && !self.from_switch {
             self.require_2fa.as_ref().map(|totp| {
                 let bot = crate::auth_2fa::TelegramBot::get();
@@ -2917,6 +2915,18 @@ impl Connection {
         }
     }
 
+    async fn verify_same_account(&mut self, lr: &mut LoginRequest) -> bool {
+        let token = std::mem::take(&mut lr.account_trust_token);
+        self.same_account_verified = self.stream.is_secured()
+            && crate::account_trust::presented_token_authorizes(&token, &Config::get_id(), &lr.my_id)
+                .await;
+        if !self.same_account_verified {
+            self.send_login_error("Both devices must be signed in to the same account")
+                .await;
+        }
+        self.same_account_verified
+    }
+
     async fn handle_login_request_without_validation(&mut self, lr: &LoginRequest) {
         self.lr = lr.clone();
         self.peer_argb = crate::str2color(&format!("{}{}", &lr.my_id, &lr.my_platform), 0xff);
@@ -2974,6 +2984,9 @@ impl Connection {
         // After handling CloseReason messages, proceed to process other message types
         if let Some(message::Union::LoginRequest(mut lr)) = msg.union {
             if !self.check_login_scope(&lr).await {
+                return false;
+            }
+            if !self.verify_same_account(&mut lr).await {
                 return false;
             }
             self.awaiting_2fa = false;
@@ -3084,108 +3097,11 @@ impl Connection {
                 self.try_start_cm_ipc();
             }
 
-            // https://github.com/rustdesk/rustdesk-server-pro/discussions/646
-            // `is_logon` is used to check login with `OPTION_ALLOW_LOGON_SCREEN_PASSWORD` == "Y".
-            // `is_logon_ui()` is a fallback for logon UI detection on Windows.
-            #[cfg(target_os = "windows")]
-            let is_logon = || {
-                crate::platform::is_prelogin() || crate::platform::is_locked() || {
-                    match crate::platform::is_logon_ui() {
-                        Ok(result) => result,
-                        Err(e) => {
-                            log::error!("Failed to detect logon UI: {:?}", e);
-                            false
-                        }
-                    }
-                }
-            };
-            #[cfg(any(target_os = "linux", target_os = "macos"))]
-            let is_logon = || crate::platform::is_prelogin() || crate::platform::is_locked();
-            #[cfg(any(target_os = "android", target_os = "ios"))]
-            let is_logon = || crate::platform::is_prelogin();
-
-            let allow_logon_screen_password =
-                crate::get_builtin_option(keys::OPTION_ALLOW_LOGON_SCREEN_PASSWORD) == "Y"
-                    && is_logon();
-
-            let trust_token = std::mem::take(&mut lr.account_trust_token);
-            self.lr.account_trust_token.clear();
-            // Only on an encrypted connection: on a plain one anything on the path can read
-            // the token out of the login message and present it first.
-            if self.stream.is_secured()
-                && crate::account_trust::presented_token_authorizes(
-                    &trust_token,
-                    &Config::get_id(),
-                    &lr.my_id,
-                )
-                .await
-            {
-                self.set_conn_audit_primary_auth(ConnAuditPrimaryAuth::AccountTrust);
-                if !self.send_logon_response_and_keep_alive().await {
-                    return false;
-                }
-                self.try_start_cm(lr.my_id, lr.my_name, self.authorized);
-            } else if (password::approve_mode() == ApproveMode::Click
-                && !allow_logon_screen_password)
-                || password::approve_mode() == ApproveMode::Both && !password::has_valid_password()
-            {
-                #[cfg(not(any(target_os = "android", target_os = "ios")))]
-                if should_use_terminal_os_login_scope(self.terminal, &lr.os_login.username) {
-                    if let Some(keep_alive) = self.prepare_terminal_login_for_authorization().await
-                    {
-                        return keep_alive;
-                    }
-                }
-                self.try_start_cm(lr.my_id, lr.my_name, false);
-                if hbb_common::get_version_number(&lr.version)
-                    >= hbb_common::get_version_number("1.2.0")
-                {
-                    self.send_login_error(crate::client::LOGIN_MSG_NO_PASSWORD_ACCESS)
-                        .await;
-                }
-                return true;
-            } else if self.is_recent_session(false) {
-                if !self.send_logon_response_and_keep_alive().await {
-                    return false;
-                }
-                self.try_start_cm(lr.my_id.clone(), lr.my_name.clone(), self.authorized);
-            } else if lr.password.is_empty() {
-                #[cfg(not(any(target_os = "android", target_os = "ios")))]
-                if should_use_terminal_os_login_scope(self.terminal, &lr.os_login.username) {
-                    if let Some(keep_alive) = self.prepare_terminal_login_for_authorization().await
-                    {
-                        return keep_alive;
-                    }
-                }
-                self.try_start_cm(lr.my_id, lr.my_name, false);
-                // A controller that sent a trust token waits for this answer before it
-                // asks for the password.
-                if !trust_token.is_empty() {
-                    self.send_login_error(crate::client::LOGIN_MSG_PASSWORD_EMPTY)
-                        .await;
-                }
-            } else {
-                let (failure, res) = self.check_failure(0).await;
-                if !res {
-                    return true;
-                }
-                if !self.validate_password(allow_logon_screen_password) {
-                    self.update_failure_with_scope(failure, false, 0, FailureScope::Default);
-                    self.check_update_temporary_password(false);
-                    self.send_login_error(crate::client::LOGIN_MSG_PASSWORD_WRONG)
-                        .await;
-                    self.try_start_cm(lr.my_id, lr.my_name, false);
-                } else {
-                    self.update_failure_with_scope(failure, true, 0, FailureScope::Default);
-                    if !self.begin_trusted_device().await {
-                        return false;
-                    }
-                    if !self.send_logon_response_and_keep_alive().await {
-                        return false;
-                    }
-                    self.try_start_cm(lr.my_id, lr.my_name, self.authorized);
-                }
+            self.set_conn_audit_primary_auth(ConnAuditPrimaryAuth::AccountTrust);
+            if !self.send_logon_response_and_keep_alive().await {
+                return false;
             }
+            self.try_start_cm(lr.my_id, lr.my_name, self.authorized);
         } else if let Some(message::Union::Auth2fa(tfa)) = msg.union {
             // A 2FA response may arrive after click authorization has completed.
             // Ignore it unless this connection is still waiting for the response.
@@ -3240,7 +3156,7 @@ impl Connection {
         } else if let Some(message::Union::SwitchSidesResponse(_s)) = msg.union {
             #[cfg(feature = "flutter")]
             #[cfg(not(any(target_os = "android", target_os = "ios")))]
-            if let Some(lr) = _s.lr.clone().take() {
+            if let Some(mut lr) = _s.lr.clone().take() {
                 SWITCH_SIDES_UUID
                     .lock()
                     .unwrap()
@@ -3261,6 +3177,9 @@ impl Connection {
                             // Switching sides authorizes without a password, so it must not bypass
                             // the whitelist, which can be a locked policy pushed by the server.
                             if !self.check_id_whitelist().await {
+                                return false;
+                            }
+                            if !self.verify_same_account(&mut lr).await {
                                 return false;
                             }
                             self.from_switch = true;

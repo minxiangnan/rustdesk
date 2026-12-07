@@ -803,7 +803,7 @@ Future<bool?> _openLoginDialog() async {
               await bind.mainSetLocalOption(
                   key: 'user_info', value: jsonEncode(resp.user ?? {}));
             }
-            unawaited(applyAccountServerConfig());
+            gFFI.userModel.refreshCurrentUser();
             if (close != null) {
               close(true);
             }
@@ -1089,7 +1089,7 @@ Future<bool?> verificationCodeDialog(
                 await bind.mainSetLocalOption(
                     key: 'user_info', value: jsonEncode(resp.user));
               }
-              unawaited(applyAccountServerConfig());
+              gFFI.userModel.refreshCurrentUser();
               close(true);
               return;
             }
