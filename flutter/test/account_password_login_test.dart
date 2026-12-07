@@ -2,15 +2,19 @@ import 'dart:async';
 import 'dart:convert';
 
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_hbb/common.dart';
 import 'package:flutter_hbb/common/widgets/login.dart';
 import 'package:flutter_hbb/consts.dart';
+import 'package:flutter_hbb/desktop/pages/connection_page.dart';
 import 'package:flutter_hbb/desktop/pages/desktop_home_page.dart';
 import 'package:flutter_hbb/generated_bridge.dart';
+import 'package:flutter_hbb/models/peer_model.dart';
 import 'package:flutter_hbb/models/peer_tab_model.dart';
 import 'package:flutter_hbb/models/platform_model.dart';
 import 'package:flutter_hbb/utils/private_network.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:get/get.dart';
 
 class _Binding extends Fake implements RustdeskImpl {
   String hidePasswordLogin = '';
@@ -69,6 +73,25 @@ class _Binding extends Fake implements RustdeskImpl {
 
   @override
   String getLocalFlutterOption({required String k, dynamic hint}) => '';
+
+  @override
+  bool isOutgoingOnly({dynamic hint}) => true;
+
+  @override
+  Future<String> mainGetLastRemoteId({dynamic hint}) async => '123456789';
+
+  @override
+  Future<void> mainLoadRecentPeers({dynamic hint}) async {}
+
+  @override
+  Future<void> mainLoadLanPeers({dynamic hint}) async {}
+
+  @override
+  Future<void> queryOnlines({required List<String> ids, dynamic hint}) async {}
+
+  @override
+  Future<String> mainHandleRelayId({required String id, dynamic hint}) async =>
+      id;
 
   @override
   bool isDisableAb({dynamic hint}) => privateClient;
@@ -202,6 +225,91 @@ void main() {
     addTearDown(gFFI.dialogManager.dismissAll);
     await tester.pumpAndSettle();
   }
+
+  Future<void> openPrivateConnectionPage(WidgetTester tester) async {
+    binding.privateClient = true;
+    Get.put(false.obs, tag: 'stop-service');
+    addTearDown(() {
+      binding.privateClient = false;
+      Get.delete<RxBool>(tag: 'stop-service');
+    });
+    await tester.pumpWidget(const MaterialApp(
+      home: Scaffold(body: ConnectionPage()),
+    ));
+    await tester.pumpAndSettle();
+  }
+
+  testWidgets('private Connect by ID reveals the ID field and Connect button',
+      (tester) async {
+    await openPrivateConnectionPage(tester);
+    await tester.tap(find.text('Connect by ID'));
+    await tester.pumpAndSettle();
+
+    expect(tester.takeException(), isNull);
+    final field = find.widgetWithText(TextField, 'Enter Remote ID');
+    expect(field.hitTestable(), findsOneWidget);
+    expect(tester.widget<TextField>(field).controller?.text, '123 456 789');
+    expect(find.widgetWithText(ElevatedButton, 'Connect').hitTestable(),
+        findsOneWidget);
+
+    await tester.enterText(field, '987654321');
+    await tester.pumpAndSettle();
+    final idInput = find.byType(TextField);
+    expect(tester.widget<TextField>(idInput).controller?.text, '987 654 321');
+
+    await tester.tap(find.text('Connect by ID'));
+    await tester.pumpAndSettle();
+    expect(idInput, findsNothing);
+
+    await tester.tap(find.text('Connect by ID'));
+    await tester.pumpAndSettle();
+    expect(tester.takeException(), isNull);
+    expect(idInput.hitTestable(), findsOneWidget);
+    expect(tester.widget<TextField>(idInput).controller?.text, '987 654 321');
+    expect(find.widgetWithText(ElevatedButton, 'Connect').hitTestable(),
+        findsOneWidget);
+
+    await tester.pumpWidget(const SizedBox.shrink());
+  });
+
+  testWidgets('clicking an online private device starts remote desktop',
+      (tester) async {
+    const channel = MethodChannel('mixin.one/flutter_multi_window_channel');
+    final messenger = tester.binding.defaultBinaryMessenger;
+    final connections = <String>[];
+    messenger.setMockMethodCallHandler(channel, (call) async {
+      expect(call.method, kWindowConnect);
+      final arguments = call.arguments['arguments'] as Map;
+      connections.add(arguments['id'] as String);
+    });
+    addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
+
+    const peerId = '234567890';
+    final group = gFFI.groupModel;
+    group.peers.add(Peer.fromJson({'id': peerId, 'hostname': 'Office Mac'}));
+    addTearDown(group.peers.clear);
+    await platformFFI.tryHandle({'name': group.peersModel.loadEvent});
+    await openPrivateConnectionPage(tester);
+    final peerName = find.text('Office Mac');
+    expect(find.text('Status unknown'), findsOneWidget);
+
+    await tester.tap(peerName);
+    await tester.pumpAndSettle();
+    expect(connections, isEmpty);
+
+    await platformFFI.tryHandle({
+      'name': Peers.queryOnlinesEvent,
+      'onlines': peerId,
+      'offlines': '',
+    });
+    await tester.pumpAndSettle();
+    expect(find.text('Online'), findsOneWidget);
+
+    await tester.tap(peerName);
+    await tester.pumpAndSettle();
+    expect(connections, [peerId]);
+    await tester.pumpWidget(const SizedBox.shrink());
+  });
 
   testWidgets('desktop account panel signs out and exposes login again',
       (tester) async {

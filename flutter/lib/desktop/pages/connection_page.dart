@@ -57,13 +57,8 @@ class _PrivateDeviceRow extends StatelessWidget {
       'macos' => Icons.laptop_mac_rounded,
       _ => Icons.computer_outlined,
     };
-    return Container(
+    final content = Padding(
       padding: const EdgeInsets.all(12),
-      decoration: BoxDecoration(
-        color: colors.surface,
-        border: Border.all(color: theme.dividerColor),
-        borderRadius: BorderRadius.circular(12),
-      ),
       child: Row(
         children: [
           Container(
@@ -143,6 +138,22 @@ class _PrivateDeviceRow extends StatelessWidget {
             ),
           ],
         ],
+      ),
+    );
+    return Material(
+      color: colors.surface,
+      shape: RoundedRectangleBorder(
+        side: BorderSide(color: theme.dividerColor),
+        borderRadius: BorderRadius.circular(12),
+      ),
+      clipBehavior: Clip.antiAlias,
+      child: InkWell(
+        onTap: online == true ? onConnect : null,
+        hoverColor: statusColor.withOpacity(0.07),
+        // The Connect button is the keyboard and accessibility entry point.
+        canRequestFocus: false,
+        excludeFromSemantics: true,
+        child: content,
       ),
     );
   }
@@ -331,6 +342,7 @@ class _ConnectionPageState extends State<ConnectionPage>
   final RxBool _idInputFocused = false.obs;
   final FocusNode _idFocusNode = FocusNode();
   final TextEditingController _idEditingController = TextEditingController();
+  final PageStorageBucket _privateIdFormStorage = PageStorageBucket();
 
   String selectedConnectionType = 'Connect';
 
@@ -618,11 +630,16 @@ class _ConnectionPageState extends State<ConnectionPage>
                           ),
                           title: Text(translate('Connect by ID')),
                           children: [
-                            Align(
-                              alignment: Alignment.centerLeft,
-                              child: _buildRemoteIDTextField(
-                                context,
-                                showTitle: false,
+                            // Keep the form's scroll positions separate from
+                            // the tile's saved expansion state.
+                            PageStorage(
+                              bucket: _privateIdFormStorage,
+                              child: Align(
+                                alignment: Alignment.centerLeft,
+                                child: _buildRemoteIDTextField(
+                                  context,
+                                  showTitle: false,
+                                ),
                               ),
                             ),
                           ],
