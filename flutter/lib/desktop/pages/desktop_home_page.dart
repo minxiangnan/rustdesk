@@ -8,6 +8,7 @@ import 'package:flutter/services.dart';
 import 'package:flutter_hbb/common.dart';
 import 'package:flutter_hbb/common/widgets/animated_rotation_widget.dart';
 import 'package:flutter_hbb/common/widgets/custom_password.dart';
+import 'package:flutter_hbb/common/widgets/login.dart';
 import 'package:flutter_hbb/consts.dart';
 import 'package:flutter_hbb/desktop/pages/connection_page.dart';
 import 'package:flutter_hbb/desktop/pages/desktop_setting_page.dart';
@@ -31,6 +32,38 @@ class DesktopHomePage extends StatefulWidget {
 
   @override
   State<DesktopHomePage> createState() => _DesktopHomePageState();
+}
+
+class DesktopAccountPanel extends StatelessWidget {
+  const DesktopAccountPanel({super.key});
+
+  @override
+  Widget build(BuildContext context) {
+    final user = gFFI.userModel;
+    return Obx(() {
+      final signedIn = user.sessionVerified.value;
+      return Padding(
+        padding: const EdgeInsets.fromLTRB(20, 12, 16, 0),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            if (signedIn)
+              Text(
+                user.accountLabelWithHandle,
+                style: Theme.of(context).textTheme.bodySmall,
+              ),
+            Align(
+              alignment: Alignment.centerLeft,
+              child: OutlinedButton(
+                onPressed: signedIn ? logOutConfirmDialog : loginDialog,
+                child: Text(translate(signedIn ? 'Logout' : 'Login')),
+              ),
+            ),
+          ],
+        ),
+      );
+    });
+  }
 }
 
 const borderColor = Color(0xFF2F65BA);
@@ -93,6 +126,7 @@ class _DesktopHomePageState extends State<DesktopHomePage>
       buildTip(context),
       if (!isOutgoingOnly) buildIDBoard(context),
       if (!isOutgoingOnly) buildPasswordBoard(context),
+      if (privateNetworkEnabled) const DesktopAccountPanel(),
       FutureBuilder<Widget>(
         future: Future.value(
             Obx(() => buildHelpCards(stateGlobal.updateUrl.value))),

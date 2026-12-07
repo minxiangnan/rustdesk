@@ -5,6 +5,7 @@ import 'package:flutter_hbb/common/widgets/peers_view.dart';
 import 'package:flutter_hbb/models/model.dart';
 import 'package:flutter_hbb/models/peer_model.dart';
 import 'package:flutter_hbb/models/platform_model.dart';
+import 'package:flutter_hbb/utils/private_network.dart';
 import 'package:get/get.dart';
 import 'dart:convert';
 import '../utils/http_service.dart' as http;
@@ -41,16 +42,23 @@ class GroupModel {
     if (!gFFI.userModel.isLogin || groupLoading.value) return;
     if (gFFI.userModel.networkError.isNotEmpty) return;
     if (!force && initialized) return;
+    final token =
+        privateNetworkEnabled ? bind.mainGetLocalOption(key: 'access_token') : null;
     if (!quiet) {
       groupLoading.value = true;
       groupLoadError.value = "";
     }
     try {
-      await _pull();
-      _tryHandlePullError();
+      await _pull(token);
     } catch (e) {
       print("pull accessibles error: $e");
     }
+    if (token != null && bind.mainGetLocalOption(key: 'access_token') != token) {
+      groupLoading.value = false;
+      if (gFFI.userModel.sessionVerified.value) await pull();
+      return;
+    }
+    _tryHandlePullError();
     groupLoading.value = false;
     initialized = true;
     platformFFI.tryHandle({'name': LoadEvent.group});
@@ -61,7 +69,7 @@ class GroupModel {
     }
   }
 
-  Future<void> _pull() async {
+  Future<void> _pull(String? token) async {
     List<DeviceGroupPayload> tmpDeviceGroups = List.empty(growable: true);
     if (!await _getDeviceGroups(tmpDeviceGroups)) {
       // old hbbs doesn't support this api
@@ -74,6 +82,9 @@ class GroupModel {
     }
     List<Peer> tmpPeers = List.empty(growable: true);
     if (!await _getPeers(tmpPeers)) {
+      return;
+    }
+    if (token != null && bind.mainGetLocalOption(key: 'access_token') != token) {
       return;
     }
     deviceGroups.value = tmpDeviceGroups;
@@ -223,6 +234,9 @@ class GroupModel {
 
   Future<bool> _getPeers(List<Peer> tmpPeers) async {
     try {
+      final owner = privateNetworkEnabled
+          ? gFFI.userModel.userName.value.toLowerCase()
+          : null;
       final api = "${await bind.mainGetApiServer()}/api/peers";
       var uri0 = Uri.parse(api);
       final pageSize = 100;
@@ -260,6 +274,10 @@ class GroupModel {
             if (data is List) {
               for (final p in data) {
                 final peerPayload = PeerPayload.fromJson(p);
+                if (owner != null &&
+                    peerPayload.user_name.toLowerCase() != owner) {
+                  continue;
+                }
                 final peer = PeerPayload.toPeer(peerPayload);
                 int index = tmpPeers.indexWhere((e) => e.id == peer.id);
                 if (index < 0) {
@@ -309,6 +327,7 @@ class GroupModel {
   }
 
   Future<void> loadCache() async {
+    if (privateNetworkEnabled) return;
     try {
       if (_cacheLoadOnceFlag || groupLoading.value || initialized) return;
       _cacheLoadOnceFlag = true;

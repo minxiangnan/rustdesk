@@ -7,6 +7,7 @@ import 'package:flutter_hbb/common/widgets/peers_view.dart';
 import 'package:flutter_hbb/common/widgets/resizable_side_panel.dart';
 import 'package:flutter_hbb/consts.dart';
 import 'package:flutter_hbb/models/state_model.dart';
+import 'package:flutter_hbb/utils/private_network.dart';
 import 'package:get/get.dart';
 
 import '../../common.dart';
@@ -45,6 +46,14 @@ class _MyGroupState extends State<MyGroup> {
       }
       return Column(
         children: [
+          if (privateNetworkEnabled)
+            Align(
+              alignment: Alignment.centerLeft,
+              child: Text(
+                translate('Accessible devices'),
+                style: Theme.of(context).textTheme.titleMedium,
+              ),
+            ).paddingOnly(left: 12, bottom: 8),
           buildErrorBanner(context,
               loading: gFFI.groupModel.groupLoading,
               err: gFFI.groupModel.groupLoadError,

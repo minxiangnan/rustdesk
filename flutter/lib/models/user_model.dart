@@ -105,6 +105,11 @@ class UserModel {
       if (bind.mainGetLocalOption(key: 'access_token') != token) return;
       final user = UserPayload.fromJson(data);
       _parseAndUpdateUser(user);
+      if (privateNetworkEnabled &&
+          !sessionVerified.value &&
+          user.name.isNotEmpty) {
+        gFFI.peerTabModel.showAccountDevices();
+      }
       sessionVerified.value = user.name.isNotEmpty;
     } catch (e) {
       debugPrint('Failed to refreshCurrentUser: $e');

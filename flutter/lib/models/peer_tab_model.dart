@@ -124,6 +124,18 @@ class PeerTabModel with ChangeNotifier {
     }
   }
 
+  void showAccountDevices() {
+    final devicesTab = PeerTabIndex.group.index;
+    if (!isEnabled[devicesTab]) return;
+    _isVisible[devicesTab] = true;
+    _currentTabCachedPeers.clear();
+    _selectedPeers.clear();
+    _multiSelectionMode = false;
+    _lastId = '';
+    _currentTab = devicesTab;
+    notifyListeners();
+  }
+
   String tabTooltip(int index) {
     if (index >= 0 && index < tabNames.length) {
       return translate(tabNames[index]);

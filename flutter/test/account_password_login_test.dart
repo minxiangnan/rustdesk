@@ -5,14 +5,23 @@ import 'package:flutter/material.dart';
 import 'package:flutter_hbb/common.dart';
 import 'package:flutter_hbb/common/widgets/login.dart';
 import 'package:flutter_hbb/consts.dart';
+import 'package:flutter_hbb/desktop/pages/desktop_home_page.dart';
 import 'package:flutter_hbb/generated_bridge.dart';
+import 'package:flutter_hbb/models/peer_tab_model.dart';
 import 'package:flutter_hbb/models/platform_model.dart';
+import 'package:flutter_hbb/utils/private_network.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 class _Binding extends Fake implements RustdeskImpl {
   String hidePasswordLogin = '';
   String? authenticatedProvider;
   Future<String?>? loginOptionsResponse;
+  final localOptions = <String, String>{};
+  String? logoutAuthorization;
+  bool privateClient = false;
+  String? deviceListAuthorization;
+  static const account = 'alice@example.test';
+  static const api = 'https://$privateServerHost:8443';
 
   @override
   String translate(
@@ -21,17 +30,47 @@ class _Binding extends Fake implements RustdeskImpl {
 
   @override
   String mainGetBuildinOption({required String key, dynamic hint}) =>
-      key == kOptionHideAccountPasswordLogin ? hidePasswordLogin : '';
+      switch (key) {
+        kOptionHideAccountPasswordLogin => hidePasswordLogin,
+        'private-server-domain' => privateClient ? privateServerHost : '',
+        kOptionHideServerSetting => privateClient ? 'Y' : '',
+        _ => '',
+      };
 
   @override
   String mainGetLocalOption({required String key, dynamic hint}) =>
-      key == kOptionEnableFlutterHttpOnRust ? 'Y' : '';
+      key == kOptionEnableFlutterHttpOnRust ? 'Y' : localOptions[key] ?? '';
+
+  @override
+  Future<void> mainSetLocalOption({
+    required String key,
+    required String value,
+    dynamic hint,
+  }) async {
+    localOptions[key] = value;
+  }
+
+  @override
+  Future<String> mainGetMyId({dynamic hint}) async => '123456789';
+
+  @override
+  Future<String> mainGetUuid({dynamic hint}) async => 'test-device';
+
+  @override
+  String mainGetLoginDeviceInfo({dynamic hint}) =>
+      '{"device_name":"Test Mac","os":"MacOS"}';
+
+  @override
+  Future<void> mainClearAb({dynamic hint}) async {}
+
+  @override
+  Future<void> mainClearGroup({dynamic hint}) async {}
 
   @override
   String getLocalFlutterOption({required String k, dynamic hint}) => '';
 
   @override
-  bool isDisableAb({dynamic hint}) => false;
+  bool isDisableAb({dynamic hint}) => privateClient;
 
   @override
   bool isDisableAccount({dynamic hint}) => false;
@@ -41,23 +80,94 @@ class _Binding extends Fake implements RustdeskImpl {
 
   @override
   Future<String> mainGetApiServer({dynamic hint}) async =>
-      'https://example.com';
+      privateClient ? api : 'https://example.com';
 
   @override
-  Future<void> mainHttpRequest(
-      {required String url,
-      required String method,
-      String? body,
-      required String header,
-      dynamic hint}) async {
-    expectSync(Uri.parse(url).path, '/api/login-options');
+  Future<String> mainGetOption({required String key, dynamic hint}) async =>
+      switch (key) {
+        'custom-rendezvous-server' => privateServerHost,
+        'relay-server' => '$privateServerHost:21117',
+        'api-server' => api,
+        'key' => 'test-key',
+        _ => '',
+      };
+
+  @override
+  Future<void> mainSaveGroup({required String json, dynamic hint}) async {}
+
+  @override
+  Future<void> mainHttpRequest({
+    required String url,
+    required String method,
+    String? body,
+    required String header,
+    dynamic hint,
+  }) async {
+    final path = Uri.parse(url).path;
+    if (path == '/api/logout') {
+      expectSync(method, 'post');
+      logoutAuthorization = jsonDecode(header)['Authorization'] as String?;
+    } else if (privateClient) {
+      expectSync(Uri.parse(url).host, privateServerHost);
+      if (path == '/api/login') {
+        expectSync(jsonDecode(body!)['id'], '123456789');
+      }
+      if (path == '/api/peers') {
+        deviceListAuthorization =
+            jsonDecode(header)['Authorization'] as String?;
+      }
+    } else {
+      expectSync(path, '/api/login-options');
+    }
   }
 
   @override
-  Future<String?> mainGetHttpStatus(
-          {required String url, dynamic hint}) async =>
-      await loginOptionsResponse ??
-      jsonEncode({'body': '["oidc/azure"]', 'headers': {}, 'status_code': 200});
+  Future<String?> mainGetHttpStatus({required String url, dynamic hint}) async {
+    final path = Uri.parse(url).path;
+    if (path == '/api/login-options' && !privateClient) {
+      final pending = loginOptionsResponse;
+      if (pending != null) return pending;
+    }
+    final body = switch (path) {
+      '/api/logout' => {'ok': true},
+      '/api/login-options' => privateClient ? [] : ['oidc/azure'],
+      '/api/login' => {
+        'type': 'access_token',
+        'access_token': 'test-token',
+        'user': {'name': account},
+      },
+      '/api/currentUser' => {'name': account},
+      '/api/client-config' => {
+        'host': privateServerHost,
+        'relay': '$privateServerHost:21117',
+        'key': 'test-key',
+      },
+      '/api/device-group/accessible' => {'data': [], 'total': 0},
+      '/api/users' => {
+        'data': [
+          {'name': account},
+        ],
+        'total': 1,
+      },
+      '/api/peers' => {
+        'data': [
+          {
+            'id': '234567890',
+            'user_name': account,
+            'info': {'device_name': 'Office Mac'},
+          },
+          {'id': '345678901', 'user_name': 'other@example.test'},
+        ],
+        'total': 2,
+      },
+      _ => throw StateError('Unexpected HTTP request: $path'),
+    };
+    return jsonEncode({
+      'body': jsonEncode(body),
+      'headers': {},
+      'status_code': 200,
+    });
+  }
 
   @override
   Future<void> mainAccountAuth(
@@ -90,6 +200,62 @@ void main() {
     addTearDown(gFFI.dialogManager.dismissAll);
     await tester.pumpAndSettle();
   }
+
+  testWidgets('desktop account panel signs out and exposes login again',
+      (tester) async {
+    final user = gFFI.userModel;
+    binding.localOptions['access_token'] = 'test-token';
+    user.userName.value = _Binding.account;
+    user.sessionVerified.value = true;
+    await tester.pumpWidget(MaterialApp(
+      navigatorKey: globalKey,
+      home: const Scaffold(body: DesktopAccountPanel()),
+    ));
+
+    expect(find.text(_Binding.account), findsOneWidget);
+    await tester.tap(find.text('Logout'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('OK'));
+    await tester.pumpAndSettle();
+
+    expect(binding.logoutAuthorization, 'Bearer test-token');
+    expect(binding.localOptions['access_token'], '');
+    expect(user.sessionVerified.value, isFalse);
+    expect(find.text(_Binding.account), findsNothing);
+    expect(find.text('Login'), findsOneWidget);
+
+    await tester.tap(find.text('Login'));
+    await tester.pumpAndSettle();
+    expect(find.widgetWithText(TextField, 'Password'), findsOneWidget);
+    gFFI.dialogManager.dismissAll();
+    await tester.pumpAndSettle();
+  });
+
+  testWidgets('private sign-in opens and syncs the same-account device tab',
+      (tester) async {
+    binding.privateClient = true;
+    addTearDown(() async {
+      binding.privateClient = false;
+      await gFFI.userModel.reset(resetOther: true);
+    });
+    final tabs = gFFI.peerTabModel;
+    tabs.setCurrentTab(PeerTabIndex.recent.index);
+    tabs.setTabVisible(PeerTabIndex.group.index, false);
+    await openLogin(tester);
+
+    await tester.enterText(
+        find.widgetWithText(TextField, 'Username'), _Binding.account);
+    await tester.enterText(
+        find.widgetWithText(TextField, 'Password'), 'test-password');
+    await tester.tap(find.widgetWithText(ElevatedButton, 'Login'));
+    await tester.pumpAndSettle();
+
+    expect(gFFI.userModel.sessionVerified.value, isTrue);
+    expect(tabs.currentTab, PeerTabIndex.group.index);
+    expect(tabs.visibleEnabledOrderedIndexs, contains(PeerTabIndex.group.index));
+    expect(binding.deviceListAuthorization, 'Bearer test-token');
+    expect(gFFI.groupModel.peers.map((peer) => peer.hostname), ['Office Mac']);
+  });
 
   for (final option in ['', 'N', 'Y']) {
     testWidgets('account password visibility with option "$option"',
