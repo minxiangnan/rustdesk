@@ -387,7 +387,9 @@ impl Client {
         ),
         (i32, String),
     )> {
-        if !crate::account_trust::signed_in() || peer.contains('@') {
+        if crate::common::private_server_enabled()
+            && (!crate::account_trust::signed_in() || peer.contains('@'))
+        {
             bail!("Sign in to your account and use a device ID on this server");
         }
         debug_assert!(peer == interface.get_id());
@@ -4918,7 +4920,7 @@ async fn send_login(
         crate::account_trust::discard_prefetched(&peer_id);
         String::new()
     };
-    if account_trust_token.is_empty() {
+    if crate::common::private_server_enabled() && account_trust_token.is_empty() {
         bail!("Both devices must be signed in to the same account");
     }
     lc.write().unwrap().account_trust_token = account_trust_token;
@@ -4989,14 +4991,19 @@ async fn send_switch_login_request(
     peer: &mut Stream,
     uuid: Uuid,
 ) -> ResultType<()> {
-    let peer_id = lc.read().unwrap().id.clone();
-    if !peer.is_secured() {
-        bail!("Switching sides requires an encrypted connection");
-    }
-    let token = crate::account_trust::fetch_token(&peer_id).await;
-    if token.is_empty() {
-        bail!("Both devices must be signed in to the same account");
-    }
+    let token = if crate::common::private_server_enabled() {
+        if !peer.is_secured() {
+            bail!("Switching sides requires an encrypted connection");
+        }
+        let peer_id = lc.read().unwrap().id.clone();
+        let token = crate::account_trust::fetch_token(&peer_id).await;
+        if token.is_empty() {
+            bail!("Both devices must be signed in to the same account");
+        }
+        token
+    } else {
+        String::new()
+    };
     let mut msg_out = Message::new();
     msg_out.set_switch_sides_response(SwitchSidesResponse {
         uuid: Bytes::from(uuid.as_bytes().to_vec()),
