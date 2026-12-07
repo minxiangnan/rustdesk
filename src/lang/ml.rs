@@ -833,5 +833,13 @@ pub static ref T: std::collections::HashMap<&'static str, &'static str> =
         ("Keyboard mode", "കീബോർഡ് മോഡ്"),
         ("Enable Unicode input", "Unicode ഇൻപുട്ട് പ്രവർത്തനക്ഷമമാക്കുക"),
         ("unicode-input-tip", "KeePassXC Auto-Type പോലുള്ള ഉപകരണങ്ങൾ അയയ്ക്കുന്ന Unicode ടെക്സ്റ്റ് ക്യാപ്‌ചർ ചെയ്യുക. ഇൻപുട്ട് ഉറവിടം 1 ആവശ്യമാണ്."),
+        ("Receiving copied files", ""),
+        ("Copied files are ready to paste", ""),
+        ("Receiving copied files was canceled", ""),
+        ("Failed to receive copied files", ""),
+        ("account-server-config-applied-tip", ""),
+        ("account-server-unreachable-tip", ""),
+        ("account-server-not-https-tip", ""),
+        ("two-finger-move-touch-tip", ""),
     ].iter().cloned().collect();
 }

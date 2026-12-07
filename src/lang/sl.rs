@@ -833,5 +833,13 @@ pub static ref T: std::collections::HashMap<&'static str, &'static str> =
         ("Keyboard mode", "Način tipkovnice"),
         ("Enable Unicode input", "Omogoči vnos Unicode"),
         ("unicode-input-tip", "Zajemi besedilo Unicode, ki ga pošiljajo orodja, kot je KeePassXC Auto-Type. Zahteva vir vnosa 1."),
+        ("Receiving copied files", ""),
+        ("Copied files are ready to paste", ""),
+        ("Receiving copied files was canceled", ""),
+        ("Failed to receive copied files", ""),
+        ("account-server-config-applied-tip", ""),
+        ("account-server-unreachable-tip", ""),
+        ("account-server-not-https-tip", ""),
+        ("two-finger-move-touch-tip", ""),
     ].iter().cloned().collect();
 }

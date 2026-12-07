@@ -104,6 +104,9 @@ pub struct Remote<T: InvokeUiSession> {
     sent_close_reason: bool,
     cursor_dedupe: CursorDedupe,
     trusted_device: crate::trusted_devices::client::Session,
+    // The paste task last looked at: its number, state, and percent.
+    #[cfg(all(target_os = "macos", feature = "unix-file-copy-paste"))]
+    file_paste_seen: Option<(u64, &'static str, i32)>,
 }
 
 #[derive(Default)]
@@ -158,6 +161,8 @@ impl<T: InvokeUiSession> Remote<T> {
             sent_close_reason: false,
             cursor_dedupe: Default::default(),
             trusted_device: Default::default(),
+            #[cfg(all(target_os = "macos", feature = "unix-file-copy-paste"))]
+            file_paste_seen: None,
         }
     }
 
@@ -349,6 +354,8 @@ impl<T: InvokeUiSession> Remote<T> {
                             }
                         }
                         _ = status_timer.tick() => {
+                            #[cfg(all(target_os = "macos", feature = "unix-file-copy-paste"))]
+                            self.report_file_paste_progress();
                             if self.handler.is_restarting_remote_device()
                                 && last_recv_time.elapsed() >= RESTART_REMOTE_DEVICE_NO_DATA_TIMEOUT
                             {
@@ -1558,8 +1565,8 @@ impl<T: InvokeUiSession> Remote<T> {
         let custom_fps = custom_fps.lock().unwrap().clone();
         // `Some` means the viewer set a rate (the slider, or the value saved
         // with a custom image quality). That choice is the ceiling. The
-        // estimate below must not be written back over it.
-        let manual_fps = custom_fps.is_some();
+        // estimate below is what this side can decode, and it goes out on its
+        // own field, so it never overwrites the choice.
         let mut custom_fps = custom_fps.unwrap_or(30);
         if custom_fps < 5 || custom_fps > 120 {
             custom_fps = 30;
@@ -1618,7 +1625,7 @@ impl<T: InvokeUiSession> Remote<T> {
         let trendings: Vec<_> = displays.iter().map(|k| fps_trending(*k)).collect();
         let should_decrease = trendings.iter().any(|v| *v == Some(false));
         let should_increase = !should_decrease && trendings.iter().any(|v| *v == Some(true));
-        if !manual_fps && (last_auto_fps.is_none() || should_decrease || should_increase) {
+        if last_auto_fps.is_none() || should_decrease || should_increase {
             // limited_fps to ensure decoding is faster than encoding
             let mut auto_fps = limited_fps;
             if should_decrease && limited_fps < max_queue_len {
@@ -1628,11 +1635,16 @@ impl<T: InvokeUiSession> Remote<T> {
                 auto_fps = 1;
             }
             if Some(auto_fps) != last_auto_fps {
+                // Sent as `auto_adjust_fps`, the decode backpressure the controlled side
+                // applies as a ceiling on whatever rate the viewer chose. Two things went
+                // wrong while it was sent as `custom_fps`. With a rate set by hand it could
+                // not be sent at all without replacing that rate, so a viewer that decodes
+                // 50 frames a second and asked for 120 was sent 120, its queue filled, and
+                // the picture ran seconds late and jumped on every overflow. And without a
+                // rate set by hand the controlled side took each new estimate for the
+                // viewer's choice and reopened its hardware encoder to match.
                 let mut misc = Misc::new();
-                misc.set_option(OptionMessage {
-                    custom_fps: auto_fps as _,
-                    ..Default::default()
-                });
+                misc.set_auto_adjust_fps(auto_fps as _);
                 let mut msg = Message::new();
                 msg.set_misc(misc);
                 // Send inline so a queued manual FPS update is applied after this decision.
@@ -2796,6 +2808,34 @@ impl<T: InvokeUiSession> Remote<T> {
         true
     }
 
+    /// Tells the UI how far the files copied on the peer have come. Called
+    /// once a second. The paste task belongs to the process, not to this
+    /// session, so a task that was already over when this session first looked
+    /// is not reported: it is some earlier copy.
+    #[cfg(all(target_os = "macos", feature = "unix-file-copy-paste"))]
+    fn report_file_paste_progress(&mut self) {
+        let Some(progress) = ContextSend::progress_percent() else {
+            return;
+        };
+        let seq = clipboard::platform::unix::macos::paste_task_seq();
+        let percent = (progress.percent * 100.0).clamp(0.0, 100.0) as i32;
+        let state = if progress.is_canceled {
+            "canceled"
+        } else if progress.is_failed {
+            "failed"
+        } else if progress.percent >= 1.0 {
+            "done"
+        } else {
+            "running"
+        };
+        let now = (seq, state, percent);
+        let before = self.file_paste_seen.replace(now);
+        if before == Some(now) || (before.is_none() && state != "running") {
+            return;
+        }
+        self.handler.file_paste_progress(state, percent);
+    }
+
     #[cfg(all(target_os = "windows", not(feature = "flutter")))]
     fn check_clipboard_file_context(&self) {
         let enabled = *self.handler.server_file_transfer_enabled.read().unwrap()
@@ -3231,7 +3271,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn manual_fps_is_not_replaced_by_the_decode_estimate() {
+    async fn decode_estimate_is_backpressure_beside_the_manual_fps() {
         let (mut remote, mut peer, mut far) = remote_and_peer().await;
         let (video_sender, _video_receiver) = std::sync::mpsc::channel();
         remote.video_threads.insert(
@@ -3255,7 +3295,10 @@ mod tests {
             .unwrap()
             .unwrap();
         let msg = Message::parse_from_bytes(&bytes).unwrap();
-        assert_eq!(msg.misc().option().custom_fps, 20);
+        // 23 decoded frames a second, less a tenth: sent as backpressure, and
+        // not as a frame rate the viewer chose.
+        assert_eq!(msg.misc().auto_adjust_fps(), 20);
+        assert!(!msg.misc().has_option());
 
         let lc = &remote.handler.lc;
         let msg = lc.write().unwrap().set_custom_fps(90, false);
@@ -3270,14 +3313,29 @@ mod tests {
         let msg = Message::parse_from_bytes(&bytes).unwrap();
         assert_eq!(msg.misc().option().custom_fps, 90);
 
+        // With 90 chosen by hand this side still decodes 23 a second. The
+        // controlled side has to hear that, or it sends 90 into a queue that
+        // drains at 23. It hears it as backpressure: the choice of 90 stands.
         remote
             .fps_control(true, HashMap::from([(0, 20)]), &mut peer)
             .await;
-        let replaced = timeout(200, far.next()).await;
+        let bytes = timeout(1000, far.next())
+            .await
+            .expect("decode backpressure was not sent at a manual frame rate")
+            .unwrap()
+            .unwrap();
+        let msg = Message::parse_from_bytes(&bytes).unwrap();
+        assert_eq!(msg.misc().auto_adjust_fps(), 20);
         assert!(
-            replaced.is_err(),
+            !msg.misc().has_option(),
             "automatic fps replaced the manual choice"
         );
+
+        // Nothing changed since, so nothing more is sent.
+        remote
+            .fps_control(true, HashMap::from([(0, 20)]), &mut peer)
+            .await;
+        assert!(timeout(200, far.next()).await.is_err());
     }
 }
 

@@ -4,6 +4,7 @@ import 'dart:convert';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_hbb/common/hbbs/hbbs.dart';
+import 'package:flutter_hbb/models/account_server_config.dart';
 import 'package:flutter_hbb/models/platform_model.dart';
 import 'package:flutter_hbb/models/user_model.dart';
 import 'package:get/get.dart';
@@ -727,11 +728,20 @@ Future<bool?> _openLoginDialog() async {
       TextEditingController(text: UserModel.getLocalUserInfo()?['name'] ?? '');
   var password = TextEditingController();
   final userFocusNode = FocusNode();
+  final showServerField = !hideAccountPasswordLogin && accountServerFieldShown();
+  final serverUrl = TextEditingController(
+      text: showServerField ? await accountServerFieldValue() : '');
+  final serverFocusNode = FocusNode();
   if (!hideAccountPasswordLogin) {
-    userFocusNode.requestFocus();
-    Timer(Duration(milliseconds: 100), () => userFocusNode..requestFocus());
+    // A device that has no server yet is asked for it first.
+    final first = showServerField && serverUrl.text.isEmpty
+        ? serverFocusNode
+        : userFocusNode;
+    first.requestFocus();
+    Timer(Duration(milliseconds: 100), () => first..requestFocus());
   }
 
+  String? serverMsg;
   String? usernameMsg;
   String? passwordMsg;
   var isInProgress = false;
@@ -765,6 +775,12 @@ Future<bool?> _openLoginDialog() async {
       }
     });
 
+    serverUrl.addListener(() {
+      if (serverMsg != null) {
+        setState(() => serverMsg = null);
+      }
+    });
+
     password.addListener(() {
       if (passwordMsg != null) {
         setState(() => passwordMsg = null);
@@ -787,6 +803,7 @@ Future<bool?> _openLoginDialog() async {
               await bind.mainSetLocalOption(
                   key: 'user_info', value: jsonEncode(resp.user ?? {}));
             }
+            unawaited(applyAccountServerConfig());
             if (close != null) {
               close(true);
             }
@@ -834,6 +851,14 @@ Future<bool?> _openLoginDialog() async {
         return;
       }
       // validate
+      String? apiUrl;
+      if (showServerField) {
+        apiUrl = normalizeAccountServerUrl(serverUrl.text);
+        if (apiUrl == null) {
+          setState(() => serverMsg = translate('Invalid server configuration'));
+          return;
+        }
+      }
       if (username.text.isEmpty) {
         setState(() => usernameMsg = translate('Username missed'));
         return;
@@ -851,7 +876,13 @@ Future<bool?> _openLoginDialog() async {
             id: await bind.mainGetMyId(),
             uuid: await bind.mainGetUuid(),
             autoLogin: true,
-            type: HttpType.kAuthReqTypeAccount));
+            type: HttpType.kAuthReqTypeAccount),
+            apiServer: apiUrl);
+        if (apiUrl != null && apiUrl != await bind.mainGetApiServer()) {
+          // The server at this address answered. The verification step and
+          // every later request go to it.
+          await bind.mainSetOption(key: 'api-server', value: apiUrl);
+        }
         await handleLoginResponse(resp, true, close);
       } on RequestException catch (err) {
         passwordMsg = translate(err.cause);
@@ -990,6 +1021,16 @@ Future<bool?> _openLoginDialog() async {
           const SizedBox(
             height: 8.0,
           ),
+          if (showServerField)
+            DialogTextField(
+              title: translate('Server'),
+              controller: serverUrl,
+              focusNode: serverFocusNode,
+              hintText: 'rd.example.net',
+              keyboardType: TextInputType.url,
+              prefixIcon: const Icon(Icons.dns_outlined),
+              errorText: serverMsg,
+            ),
           if (!hideAccountPasswordLogin)
             LoginWidgetUserPass(
               username: username,
@@ -1048,6 +1089,7 @@ Future<bool?> verificationCodeDialog(
                 await bind.mainSetLocalOption(
                     key: 'user_info', value: jsonEncode(resp.user));
               }
+              unawaited(applyAccountServerConfig());
               close(true);
               return;
             }

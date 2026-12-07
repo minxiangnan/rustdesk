@@ -833,5 +833,13 @@ pub static ref T: std::collections::HashMap<&'static str, &'static str> =
         ("Keyboard mode", "โหมดคีย์บอร์ด"),
         ("Enable Unicode input", "เปิดใช้งานการป้อนข้อมูล Unicode"),
         ("unicode-input-tip", "จับข้อความ Unicode ที่ส่งจากเครื่องมือ เช่น KeePassXC Auto-Type โดยต้องใช้แหล่งป้อนข้อมูล 1"),
+        ("Receiving copied files", ""),
+        ("Copied files are ready to paste", ""),
+        ("Receiving copied files was canceled", ""),
+        ("Failed to receive copied files", ""),
+        ("account-server-config-applied-tip", ""),
+        ("account-server-unreachable-tip", ""),
+        ("account-server-not-https-tip", ""),
+        ("two-finger-move-touch-tip", ""),
     ].iter().cloned().collect();
 }

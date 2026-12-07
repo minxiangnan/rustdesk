@@ -7,8 +7,10 @@
 //! check leaves the existing password and click flow unchanged.
 
 use std::{
+    collections::HashMap,
+    sync::Mutex,
     thread,
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use hbb_common::{
@@ -19,6 +21,8 @@ use hbb_common::{
     config::Config,
     log,
     sodiumoxide::crypto::sign,
+    tls::TlsType,
+    tokio,
 };
 use serde::Deserialize;
 
@@ -29,6 +33,52 @@ pub use base::config::keys::{
 
 const CLOCK_SKEW_SECS: i64 = 30;
 const TRUST_TTL_SECS: i64 = 60;
+
+// Every call to the API server is bounded by this, so a slow or unreachable
+// server costs at most this much before the password flow takes over.
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(3);
+// A token asked for at the start of a connection is used if the login comes
+// within this. It is issued for TRUST_TTL_SECS, so at least that much less
+// this is left when the controlled side checks it.
+const PREFETCH_FRESH: Duration = Duration::from_secs(30);
+// The pooled connection to the API server stays open for 90 seconds idle, so
+// one warm-up per this long keeps it open while connections keep coming.
+const WARM_UP_INTERVAL: Duration = Duration::from_secs(20);
+
+lazy_static::lazy_static! {
+    // Trust tokens asked for when a connection to that peer started.
+    static ref PREFETCHED: Mutex<HashMap<String, Prefetched>> = Default::default();
+    // One client for all trust calls, so they share a kept-alive connection.
+    // Each API call used to build a client of its own, and paid a TCP and a TLS
+    // handshake, two to three round trips, before the request itself.
+    static ref CLIENT: Mutex<Option<(ClientKey, reqwest::Client)>> = Default::default();
+    // The validating TLS backend that last reached the API server.
+    static ref TLS_BACKEND: Mutex<Option<u8>> = Default::default();
+    static ref LAST_WARM_UP: Mutex<Option<Instant>> = Default::default();
+}
+
+struct Prefetched {
+    started: Instant,
+    handle: tokio::task::JoinHandle<String>,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct ClientKey {
+    tls: u8,
+    proxy: String,
+}
+
+const TLS_PLAIN: u8 = 0;
+const TLS_RUSTLS: u8 = 1;
+const TLS_NATIVE: u8 = 2;
+
+fn tls_type(code: u8) -> TlsType {
+    match code {
+        TLS_PLAIN => TlsType::Plain,
+        TLS_NATIVE => TlsType::NativeTls,
+        _ => TlsType::Rustls,
+    }
+}
 
 #[derive(Debug, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
@@ -99,17 +149,132 @@ pub fn pubkey_from_user_info(value: &str) -> String {
         .unwrap_or_default()
 }
 
+/// Starts asking for a trust token to `peer_id` while the connection to it is
+/// being made. The request used to start only once the peer had answered, so
+/// its whole round trip came on top of the connection time. `fetch_token`
+/// takes the answer. Asking costs nothing on the peer's side: the token is only
+/// sent on a connection encrypted to the peer, see `client::send_login`.
+pub fn prefetch_token(peer_id: &str) {
+    if peer_id.is_empty()
+        || !trust_enabled()
+        || option(OPTION_TOKEN).is_empty()
+        || api_url("account-trust/token").is_none()
+    {
+        return;
+    }
+    let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+        return;
+    };
+    let id = peer_id.to_owned();
+    let handle = runtime.spawn(async move { request_token(&id).await });
+    let mut prefetched = PREFETCHED.lock().unwrap();
+    // A session that ended before its login never took its token. A stale one
+    // is not used anyway, so it goes here rather than staying for good.
+    prefetched.retain(|_, p| {
+        let fresh = p.started.elapsed() < PREFETCH_FRESH;
+        if !fresh {
+            p.handle.abort();
+        }
+        fresh
+    });
+    let previous = prefetched.insert(
+        peer_id.to_owned(),
+        Prefetched {
+            started: Instant::now(),
+            handle,
+        },
+    );
+    if let Some(previous) = previous {
+        previous.handle.abort();
+    }
+}
+
+/// Drops a token asked for in advance that will not be sent.
+pub fn discard_prefetched(peer_id: &str) {
+    if let Some(prefetched) = PREFETCHED.lock().unwrap().remove(peer_id) {
+        prefetched.handle.abort();
+    }
+}
+
+/// The trust token for a connection to `peer_id`, or empty. Uses the one asked
+/// for when the connection started, once: a token is single use.
 pub async fn fetch_token(peer_id: &str) -> String {
+    if peer_id.is_empty() {
+        return String::new();
+    }
+    let prefetched = PREFETCHED.lock().unwrap().remove(peer_id);
+    if let Some(prefetched) = prefetched {
+        if prefetched.started.elapsed() < PREFETCH_FRESH {
+            match tokio::time::timeout(REQUEST_TIMEOUT, prefetched.handle).await {
+                // An empty answer is the server's: no trust for this pair.
+                // Asking again would only add another round trip.
+                Ok(Ok(token)) => return token,
+                Ok(Err(_)) => {} // cancelled with the runtime that started it
+                Err(_) => return String::new(),
+            }
+        } else {
+            prefetched.handle.abort();
+        }
+    }
+    request_token(peer_id).await
+}
+
+/// An option as this process sees it. The server process owns the config. A
+/// desktop UI process, which asks for tokens and pushes the setting, gets the
+/// server's options over IPC: its own `Config` is the copy read at startup and
+/// misses a sign-in, a new API server, or the switch turned off since then.
+fn option(key: &str) -> String {
+    #[cfg(not(any(target_os = "android", target_os = "ios", test)))]
+    if !crate::is_server() {
+        return crate::ui_interface::get_option(key);
+    }
+    Config::get_option(key)
+}
+
+fn trust_enabled() -> bool {
+    hbb_common::config::option2bool(OPTION_ENABLE, &option(OPTION_ENABLE))
+}
+
+/// Opens the connection to the API server ahead of a login that will need it.
+/// Called when the rendezvous server announces an incoming connection, so the
+/// TCP and TLS handshakes are done by the time the peer's login arrives and the
+/// trust check costs one round trip.
+pub fn warm_up() {
+    if !trust_enabled()
+        || option(OPTION_TOKEN).is_empty()
+        || option(OPTION_PUBKEY).is_empty()
+    {
+        return;
+    }
+    let Some(url) = api_url("health") else {
+        return;
+    };
+    {
+        let mut last = LAST_WARM_UP.lock().unwrap();
+        if last.is_some_and(|at| at.elapsed() < WARM_UP_INTERVAL) {
+            return;
+        }
+        *last = Some(Instant::now());
+    }
+    let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+        return;
+    };
+    runtime.spawn(async move {
+        let _ = tokio::time::timeout(REQUEST_TIMEOUT, send(&url, None, "")).await;
+    });
+}
+
+async fn request_token(peer_id: &str) -> String {
     if peer_id.is_empty() {
         return String::new();
     }
     // The server also refuses a controller whose device flag is off. This
     // device must stop asking before that round trip: login resets the server
     // flag to on, and the push below can fail.
-    if !hbb_common::config::option2bool(OPTION_ENABLE, &Config::get_option(OPTION_ENABLE)) {
+    if !hbb_common::config::option2bool(OPTION_ENABLE, &option(OPTION_ENABLE)) {
         return String::new();
     }
-    let access = Config::get_option(OPTION_TOKEN);
+    let access = option(OPTION_TOKEN);
     if access.is_empty() {
         return String::new();
     }
@@ -139,11 +304,11 @@ pub async fn presented_token_authorizes(token: &str, my_id: &str, peer_id: &str)
     if token.is_empty() || my_id.is_empty() || peer_id.is_empty() {
         return false;
     }
-    if !hbb_common::config::option2bool(OPTION_ENABLE, &Config::get_option(OPTION_ENABLE)) {
+    if !hbb_common::config::option2bool(OPTION_ENABLE, &option(OPTION_ENABLE)) {
         return false;
     }
-    let pubkey = Config::get_option(OPTION_PUBKEY);
-    let access = Config::get_option(OPTION_TOKEN);
+    let pubkey = option(OPTION_PUBKEY);
+    let access = option(OPTION_TOKEN);
     if pubkey.is_empty() || access.is_empty() {
         return false;
     }
@@ -199,12 +364,12 @@ pub fn spawn_push_enabled(enabled: bool) {
 }
 
 pub fn spawn_push_current() {
-    let enabled = hbb_common::config::option2bool(OPTION_ENABLE, &Config::get_option(OPTION_ENABLE));
+    let enabled = hbb_common::config::option2bool(OPTION_ENABLE, &option(OPTION_ENABLE));
     spawn_push_enabled(enabled);
 }
 
 async fn push_enabled(enabled: bool) {
-    let access = Config::get_option(OPTION_TOKEN);
+    let access = option(OPTION_TOKEN);
     if access.is_empty() {
         return;
     }
@@ -221,27 +386,121 @@ async fn push_enabled(enabled: bool) {
 
 fn api_url(path: &str) -> Option<String> {
     let base = crate::common::get_api_server(
-        Config::get_option("api-server"),
-        Config::get_option("custom-rendezvous-server"),
+        option("api-server"),
+        option("custom-rendezvous-server"),
     );
     if base.is_empty() {
-        None
-    } else {
-        Some(format!("{base}/api/{path}"))
+        return None;
+    }
+    if !transport_is_trusted(&base) {
+        log::warn!("same-account trust is off: the API server must be reached over https");
+        return None;
+    }
+    Some(format!("{base}/api/{path}"))
+}
+
+/// The account token goes out on this URL and the answer decides whether a
+/// connection gets in without a password, so the transport has to be one a
+/// machine on the path cannot read or rewrite. That is https. Plain http is
+/// accepted only for a literal loopback or private address, which is how a
+/// server on the same machine or the same LAN is reached. With no API server
+/// set, the client derives `http://<id-server>:21114`; for a public name that
+/// is refused here and trust stays off until an https API server is set.
+fn transport_is_trusted(base: &str) -> bool {
+    if base.starts_with("https://") {
+        return true;
+    }
+    let Some(rest) = base.strip_prefix("http://") else {
+        return false;
+    };
+    let authority = rest.split('/').next().unwrap_or("");
+    let host = match authority.strip_prefix('[') {
+        Some(v6) => v6.split(']').next().unwrap_or(""),
+        None => authority
+            .rsplit_once(':')
+            .map(|(host, _port)| host)
+            .unwrap_or(authority),
+    };
+    match host.parse::<std::net::IpAddr>() {
+        Ok(std::net::IpAddr::V4(ip)) => ip.is_loopback() || ip.is_private(),
+        Ok(std::net::IpAddr::V6(ip)) => ip.is_loopback(),
+        Err(_) => host.eq_ignore_ascii_case("localhost"),
     }
 }
 
+/// Straight to the API server and nowhere else. The general helper retries a
+/// failed request through the rendezvous server's raw TCP proxy, which would
+/// carry the Authorization header over a connection that may not be encrypted.
 async fn post_json(url: &str, body: String, access: &str) -> Option<(u16, String)> {
-    let header = format!("Authorization: Bearer {access}");
-    match hbb_common::tokio::time::timeout(
-        Duration::from_secs(3),
-        crate::common::post_request_with_status(url.to_owned(), body, &header),
-    )
-    .await
-    {
-        Ok(Ok(response)) => Some(response),
-        _ => None,
+    tokio::time::timeout(REQUEST_TIMEOUT, send(url, Some(body), access))
+        .await
+        .ok()
+        .flatten()
+}
+
+/// One request on the shared client. The certificate is always checked: the
+/// general helper falls back to accepting an invalid one, which for these calls
+/// would let anyone on the path answer for the API server and decide who gets in
+/// without a password. If the TLS backend in use fails, the other validating
+/// one is tried once.
+async fn send(url: &str, body: Option<String>, access: &str) -> Option<(u16, String)> {
+    let first = if url.starts_with("http://") {
+        TLS_PLAIN
+    } else {
+        TLS_BACKEND.lock().unwrap().unwrap_or(TLS_RUSTLS)
+    };
+    let second = match first {
+        TLS_RUSTLS => TLS_NATIVE,
+        TLS_NATIVE => TLS_RUSTLS,
+        other => other,
+    };
+    for tls in [first, second] {
+        let client = shared_client(tls);
+        let mut request = match &body {
+            Some(body) => client
+                .post(url)
+                .header("Content-Type", "application/json")
+                .body(body.clone()),
+            None => client.get(url),
+        };
+        if !access.is_empty() {
+            request = request.bearer_auth(access);
+        }
+        match request.send().await {
+            Ok(response) => {
+                if tls != TLS_PLAIN {
+                    *TLS_BACKEND.lock().unwrap() = Some(tls);
+                }
+                let status = response.status().as_u16();
+                let text = response.text().await.ok()?;
+                return Some((status, text));
+            }
+            Err(err) => {
+                log::debug!("account trust request failed: {err}");
+                // A client whose connection broke is not handed out again.
+                *CLIENT.lock().unwrap() = None;
+            }
+        }
     }
+    None
+}
+
+fn shared_client(tls: u8) -> reqwest::Client {
+    let key = ClientKey {
+        tls,
+        proxy: Config::get_socks()
+            .and_then(|conf| serde_json::to_string(&conf).ok())
+            .unwrap_or_default(),
+    };
+    let mut cached = CLIENT.lock().unwrap();
+    if let Some((cached_key, client)) = cached.as_ref() {
+        if *cached_key == key {
+            return client.clone();
+        }
+    }
+    let client = crate::hbbs_http::create_http_client_async(tls_type(tls), false);
+    *cached = Some((key, client.clone()));
+    client
 }
 
 fn unix_now() -> i64 {
@@ -352,6 +611,145 @@ mod tests {
         assert!(token.is_empty());
         assert!(started.elapsed() < Duration::from_secs(1));
         drop(listener);
+    }
+
+    /// An HTTP/1.1 server that keeps connections open. It counts the
+    /// connections it accepted and the requests it answered, and answers each
+    /// request with `respond(request_number)`.
+    struct KeepAliveServer {
+        port: u16,
+        accepted: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        requests: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl KeepAliveServer {
+        fn start(respond: fn(usize) -> (u16, String)) -> Self {
+            use std::sync::{atomic::Ordering, Arc};
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let accepted = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let requests = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let (acc, req) = (accepted.clone(), requests.clone());
+            thread::spawn(move || {
+                for stream in listener.incoming() {
+                    let Ok(mut stream) = stream else { return };
+                    acc.fetch_add(1, Ordering::SeqCst);
+                    let req = req.clone();
+                    thread::spawn(move || loop {
+                        let mut head = Vec::new();
+                        let mut byte = [0u8; 1];
+                        while !head.ends_with(b"\r\n\r\n") {
+                            match stream.read(&mut byte) {
+                                Ok(1) => head.push(byte[0]),
+                                _ => return,
+                            }
+                        }
+                        let text = String::from_utf8_lossy(&head).to_ascii_lowercase();
+                        let length = text
+                            .lines()
+                            .find_map(|line| line.strip_prefix("content-length:"))
+                            .and_then(|value| value.trim().parse::<usize>().ok())
+                            .unwrap_or(0);
+                        let mut body = vec![0u8; length];
+                        if stream.read_exact(&mut body).is_err() {
+                            return;
+                        }
+                        let n = req.fetch_add(1, Ordering::SeqCst) + 1;
+                        let (status, answer) = respond(n);
+                        let reply = format!(
+                            "HTTP/1.1 {status} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{answer}",
+                            answer.len()
+                        );
+                        if stream.write_all(reply.as_bytes()).is_err() {
+                            return;
+                        }
+                    });
+                }
+            });
+            Self { port, accepted, requests }
+        }
+
+        fn accepted(&self) -> usize {
+            self.accepted.load(std::sync::atomic::Ordering::SeqCst)
+        }
+
+        fn requests(&self) -> usize {
+            self.requests.load(std::sync::atomic::Ordering::SeqCst)
+        }
+    }
+
+    #[tokio::test]
+    async fn a_token_asked_for_at_connect_is_used_once() {
+        let _lock = CONFIG_TEST.lock().unwrap_or_else(|err| err.into_inner());
+        let server = KeepAliveServer::start(|n| (200, format!("{{\"token\":\"tok-{n}\"}}")));
+        let _restore = set_trust_config(&format!("http://127.0.0.1:{}", server.port), "Y", "access");
+
+        prefetch_token("222000222");
+        // The request goes out before the login asks for it.
+        let started = Instant::now();
+        while server.requests() == 0 && started.elapsed() < Duration::from_secs(2) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(server.requests(), 1);
+        assert_eq!(fetch_token("222000222").await, "tok-1");
+        assert_eq!(server.requests(), 1, "the login asked the server again");
+        // Single use: the next login asks for a new one.
+        assert_eq!(fetch_token("222000222").await, "tok-2");
+        assert_eq!(server.requests(), 2);
+        // The calls shared one kept-alive connection.
+        assert_eq!(server.accepted(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_refused_token_is_not_asked_for_twice() {
+        let _lock = CONFIG_TEST.lock().unwrap_or_else(|err| err.into_inner());
+        let server = KeepAliveServer::start(|_| (404, "{\"error\":\"Not found\"}".to_owned()));
+        let _restore = set_trust_config(&format!("http://127.0.0.1:{}", server.port), "Y", "access");
+        prefetch_token("333000333");
+        assert_eq!(fetch_token("333000333").await, "");
+        assert_eq!(server.requests(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_discarded_token_is_not_used() {
+        let _lock = CONFIG_TEST.lock().unwrap_or_else(|err| err.into_inner());
+        let server = KeepAliveServer::start(|n| (200, format!("{{\"token\":\"tok-{n}\"}}")));
+        let _restore = set_trust_config(&format!("http://127.0.0.1:{}", server.port), "Y", "access");
+        prefetch_token("444000444");
+        discard_prefetched("444000444");
+        let token = fetch_token("444000444").await;
+        // Either the discarded request never reached the server, or it did and
+        // its token was thrown away: the login gets a token of its own.
+        assert_eq!(token, format!("tok-{}", server.requests()));
+    }
+
+    #[tokio::test]
+    async fn a_token_no_login_took_does_not_stay() {
+        let _lock = CONFIG_TEST.lock().unwrap_or_else(|err| err.into_inner());
+        let server = KeepAliveServer::start(|n| (200, format!("{{\"token\":\"tok-{n}\"}}")));
+        let _restore = set_trust_config(&format!("http://127.0.0.1:{}", server.port), "Y", "access");
+        PREFETCHED.lock().unwrap().insert(
+            "555000555".to_owned(),
+            Prefetched {
+                started: Instant::now() - PREFETCH_FRESH,
+                handle: tokio::spawn(async { "tok-stale".to_owned() }),
+            },
+        );
+        prefetch_token("666000666");
+        assert!(!PREFETCHED.lock().unwrap().contains_key("555000555"));
+        discard_prefetched("666000666");
+    }
+
+    #[test]
+    fn plain_http_is_trusted_only_on_this_machine_or_the_lan() {
+        assert!(transport_is_trusted("https://rd.example.net"));
+        assert!(transport_is_trusted("http://127.0.0.1:21114"));
+        assert!(transport_is_trusted("http://192.168.1.20:21114"));
+        assert!(transport_is_trusted("http://localhost:21114"));
+        assert!(transport_is_trusted("http://[::1]:21114"));
+        assert!(!transport_is_trusted("http://rd.example.net:21114"));
+        assert!(!transport_is_trusted("http://8.8.8.8:21114"));
+        assert!(!transport_is_trusted("ftp://127.0.0.1"));
     }
 
     #[test]

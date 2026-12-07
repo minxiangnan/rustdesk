@@ -3110,12 +3110,15 @@ impl Connection {
 
             let trust_token = std::mem::take(&mut lr.account_trust_token);
             self.lr.account_trust_token.clear();
-            if crate::account_trust::presented_token_authorizes(
-                &trust_token,
-                &Config::get_id(),
-                &lr.my_id,
-            )
-            .await
+            // Only on an encrypted connection: on a plain one anything on the path can read
+            // the token out of the login message and present it first.
+            if self.stream.is_secured()
+                && crate::account_trust::presented_token_authorizes(
+                    &trust_token,
+                    &Config::get_id(),
+                    &lr.my_id,
+                )
+                .await
             {
                 self.set_conn_audit_primary_auth(ConnAuditPrimaryAuth::AccountTrust);
                 if !self.send_logon_response_and_keep_alive().await {
@@ -3155,6 +3158,12 @@ impl Connection {
                     }
                 }
                 self.try_start_cm(lr.my_id, lr.my_name, false);
+                // A controller that sent a trust token waits for this answer before it
+                // asks for the password.
+                if !trust_token.is_empty() {
+                    self.send_login_error(crate::client::LOGIN_MSG_PASSWORD_EMPTY)
+                        .await;
+                }
             } else {
                 let (failure, res) = self.check_failure(0).await;
                 if !res {

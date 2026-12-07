@@ -104,6 +104,13 @@ class _RawTouchGestureDetectorRegionState
   bool _touchModePanStarted = false;
   Offset _doubleFinerTapPosition = Offset.zero;
 
+  // Mobile: two fingers zoom or drag, decided per gesture.
+  final _twoFinger = TwoFingerIntentTracker();
+  // Whether the current two-finger drag scrolls the remote or moves the canvas.
+  bool _twoFingerDragScrolls = false;
+  // Time between one-finger moves, for the cursor speed in mouse mode.
+  final _panClock = Stopwatch();
+
   // For mouse mode, we need to block the events when the cursor is in a blocked area.
   // So we need to cache the last tap down position.
   Offset? _lastTapDownPositionForMouseMode;
@@ -142,6 +149,9 @@ class _RawTouchGestureDetectorRegionState
     _lastTapDownGlobalPosition = d.globalPosition;
     if (isNotTouchBasedDevice()) {
       return;
+    }
+    if (isMobile) {
+      inputModel.stopMobileScrollFling();
     }
     if (handleTouch) {
       _lastPosOfDoubleTapDown = d.localPosition;
@@ -355,6 +365,9 @@ class _RawTouchGestureDetectorRegionState
   onOneFingerPanStart(BuildContext context, DragStartDetails d) async {
     final TapDownDetails? lastTapDownDetails = _lastTapDownDetails;
     _lastTapDownDetails = null;
+    _panClock
+      ..reset()
+      ..stop();
     lastDeviceKind = d.kind ?? lastDeviceKind;
     if (isNotTouchBasedDevice()) {
       return;
@@ -418,8 +431,20 @@ class _RawTouchGestureDetectorRegionState
     if (inputModel.relativeMouseMode.value) {
       await inputModel.sendMobileRelativeMouseMove(d.delta.dx, d.delta.dy);
     } else {
-      await ffi.cursorModel.updatePan(d.delta, d.localPosition, handleTouch);
+      final delta = handleTouch ? d.delta : d.delta * _cursorGain(d.delta);
+      await ffi.cursorModel.updatePan(delta, d.localPosition, handleTouch);
     }
+  }
+
+  // Mouse mode: how far the cursor goes for this finger movement.
+  double _cursorGain(Offset delta) {
+    final ms = _panClock.isRunning
+        ? (_panClock.elapsedMicroseconds / 1000).clamp(4.0, 50.0)
+        : 16.0;
+    _panClock
+      ..reset()
+      ..start();
+    return mobileCursorGain(delta.distance / ms);
   }
 
   onOneFingerPanEnd(DragEndDetails d) async {
@@ -452,6 +477,10 @@ class _RawTouchGestureDetectorRegionState
     if (isNotTouchBasedDevice()) {
       return;
     }
+    _twoFinger.reset();
+    if (isMobile) {
+      inputModel.onMobileScrollStart();
+    }
     if (isSpecialHoldDragActive) {
       // Initialize the last focal point to calculate deltas manually.
       _lastSpecialHoldDragFocalPoint = d.focalPoint;
@@ -472,7 +501,9 @@ class _RawTouchGestureDetectorRegionState
       return;
     }
 
-    if (canvasLocked) return;
+    // A locked canvas neither zooms nor moves; two fingers still scroll.
+    final mobileScroll = isMobile && inputModel.mobileTwoFingerScrollSupported;
+    if (canvasLocked && !mobileScroll) return;
 
     if ((isDesktop || isWebDesktop)) {
       final scale = ((d.scale - _scale) * 1000).toInt();
@@ -488,11 +519,44 @@ class _RawTouchGestureDetectorRegionState
       }
     } else {
       // mobile
-      ffi.canvasModel.updateScale(d.scale / _scale, d.focalPoint);
-      _scale = d.scale;
-      ffi.canvasModel.panX(d.focalPointDelta.dx);
-      ffi.canvasModel.panY(d.focalPointDelta.dy);
+      if (!mobileScroll) {
+        _zoomAndMoveCanvas(d, d.focalPointDelta);
+        return;
+      }
+      final wasUndecided = _twoFinger.intent == TwoFingerIntent.undecided;
+      final intent = _twoFinger.update(d.scale, d.focalPointDelta);
+      if (intent == TwoFingerIntent.undecided) return;
+      final move = wasUndecided ? _twoFinger.takePending() : d.focalPointDelta;
+      if (intent == TwoFingerIntent.zoom) {
+        if (!canvasLocked) _zoomAndMoveCanvas(d, move);
+        return;
+      }
+      if (wasUndecided) {
+        // Mouse mode scrolls, as a trackpad does. Touch mode moves a zoomed-in
+        // canvas, which has no other gesture, and scrolls otherwise.
+        _twoFingerDragScrolls =
+            canvasLocked || !handleTouch || !_canvasLargerThanView();
+      }
+      if (_twoFingerDragScrolls) {
+        inputModel.onMobileScrollUpdate(move);
+      } else {
+        ffi.canvasModel.panX(move.dx);
+        ffi.canvasModel.panY(move.dy);
+      }
     }
+  }
+
+  void _zoomAndMoveCanvas(ScaleUpdateDetails d, Offset move) {
+    ffi.canvasModel.updateScale(d.scale / _scale, d.focalPoint);
+    _scale = d.scale;
+    ffi.canvasModel.panX(move.dx);
+    ffi.canvasModel.panY(move.dy);
+  }
+
+  bool _canvasLargerThanView() {
+    final canvas = ffi.canvasModel;
+    return canvas.getDisplayWidth() * canvas.scale > canvas.size.width + 1 ||
+        canvas.getDisplayHeight() * canvas.scale > canvas.size.height + 1;
   }
 
   onTwoFingerScaleEnd(ScaleEndDetails d) async {
@@ -508,6 +572,10 @@ class _RawTouchGestureDetectorRegionState
     } else {
       // mobile
       _scale = 1;
+      if (_twoFinger.intent == TwoFingerIntent.drag && _twoFingerDragScrolls) {
+        inputModel.onMobileScrollEnd(d.velocity.pixelsPerSecond);
+      }
+      _twoFinger.reset();
       // No idea why we need to set the view style to "" here.
       // bind.sessionSetViewStyle(sessionId: sessionId, value: "");
     }

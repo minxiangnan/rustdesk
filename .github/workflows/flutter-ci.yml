@@ -2,6 +2,15 @@ name: Full Flutter CI
 
 on:
   workflow_dispatch:
+    inputs:
+      # GitHub stopped running workflows on this fork "due to the scale of
+      # GitHub Actions usage" after a few runs of the full matrix, and disabled
+      # this workflow each time it was started again. A run by hand therefore
+      # builds one target per platform unless the full matrix is asked for.
+      light:
+        description: "One build per platform (Windows x64, macOS x64, Android arm64) instead of the full matrix"
+        type: boolean
+        default: true
   pull_request:
     paths-ignore:
     - "docs/**"
@@ -19,6 +28,15 @@ on:
 
 jobs:
   run-ci:
+    # flutter-build.yml has jobs that ask for contents: write. A called workflow
+    # cannot hold more than its caller, and where the repository's default token
+    # is read-only, as on a fork, the whole run is refused at startup without this.
+    permissions:
+      contents: write
     uses: ./.github/workflows/flutter-build.yml
     with:
       upload-artifact: false
+      # A run by hand follows its input. A pull request or a push builds the
+      # full matrix on rustdesk/rustdesk, and the light set on a fork: there
+      # every push to an open pull request started the full matrix again.
+      light: ${{ github.event_name == 'workflow_dispatch' && inputs.light == true || github.event_name != 'workflow_dispatch' && github.repository != 'rustdesk/rustdesk' }}

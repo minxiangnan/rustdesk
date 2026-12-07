@@ -9,27 +9,57 @@ use crate::{
     },
     send_data, ClipboardFile, CliprdrError, CliprdrServiceContext, ProgressPercent,
 };
-use hbb_common::{allow_err, bail, log, ResultType};
+use hbb_common::{bail, log, ResultType};
 use objc2::{msg_send_id, rc::autoreleasepool, rc::Id, runtime::ProtocolObject, ClassType};
 use objc2_app_kit::{NSPasteboard, NSPasteboardTypeFileURL};
-use objc2_foundation::{NSArray, NSString};
+use objc2_foundation::{NSArray, NSString, NSURL};
 use std::{
     io,
     path::{Path, PathBuf},
     sync::{
+        atomic::{AtomicBool, Ordering},
         mpsc::{channel, Receiver, RecvTimeoutError, Sender},
         Arc, Mutex,
     },
     thread,
-    time::Duration,
+    time::{Duration, SystemTime},
 };
 
 lazy_static::lazy_static! {
     static ref PASTE_OBSERVER_INFO: Arc<Mutex<Option<PasteObserverInfo>>> = Default::default();
+    // The file list the peer last announced, until its descriptors arrive.
+    static ref ANNOUNCED_LIST: Mutex<Option<AnnouncedList>> = Default::default();
 }
+
+// Whether the running paste task is a download made ahead of any paste. Such a
+// download is dropped when the peer copies something else; a paste the user
+// started in Finder is not.
+static DOWNLOAD_AHEAD_ACTIVE: AtomicBool = AtomicBool::new(false);
 
 pub const TEMP_FILE_PREFIX: &str = ".rustdesk_";
 const RUSTDESK_FILE_URL_OWNER_TYPE: &str = "com.rustdesk.file-url-owner";
+// Marks files downloaded ahead. A different mark from the lazy placeholder's:
+// the placeholder is wiped when the session ends, because nothing could fill
+// it any more, while downloaded files are complete and stay pasteable.
+const RUSTDESK_DOWNLOADED_FILE_OWNER_TYPE: &str = "com.rustdesk.file-url-downloaded";
+
+// A copied list up to this size is downloaded as soon as the peer copies it,
+// and the pasteboard then holds the real files under their real names. That is
+// what lets a paste land in a chat box, a mail, or any app, not only in a
+// Finder folder: those read the file the pasteboard names, and the lazy
+// placeholder below is an empty file with another name until Finder has copied
+// it somewhere this process can see. A larger list keeps the lazy way, so
+// copying a huge folder on the peer does not transfer it before anyone pastes.
+const DOWNLOAD_AHEAD_LIMIT: u64 = 512 * 1024 * 1024;
+const DOWNLOAD_AHEAD_DIR: &str = "rustdesk-clipboard-files";
+// Earlier downloads kept besides the new one: an app may still be reading the
+// files of the paste before this copy.
+const DOWNLOAD_AHEAD_KEPT: usize = 2;
+
+struct AnnouncedList {
+    conn_id: i32,
+    file_descriptor_id: i32,
+}
 
 #[derive(Default, Debug, Clone, PartialEq)]
 pub(super) struct PasteObserverInfo {
@@ -212,10 +242,17 @@ impl PasteboardContext {
 
                 let task_lock = self.paste_task.lock().unwrap();
                 if !task_lock.is_finished() {
-                    return Err(CliprdrError::CommonError {
-                        description: "previous file paste task is not finished".to_string(),
-                    });
+                    if DOWNLOAD_AHEAD_ACTIVE.load(Ordering::SeqCst) {
+                        // Nobody asked for those files yet and the peer's clipboard
+                        // has moved on.
+                        task_lock.cancel();
+                    } else {
+                        return Err(CliprdrError::CommonError {
+                            description: "previous file paste task is not finished".to_string(),
+                        });
+                    }
                 }
+                drop(task_lock);
                 self.handle_format_list(conn_id, format_list)?;
             }
             ClipboardFile::FormatDataResponse {
@@ -263,13 +300,89 @@ impl PasteboardContext {
                 });
             };
 
-            autoreleasepool(|_| self.set_clipboard_item(tx_handle, conn_id, file_descriptor_id))?;
+            // Ask for the list now. Its size decides between downloading ahead and
+            // the lazy placeholder, see DOWNLOAD_AHEAD_LIMIT.
+            ANNOUNCED_LIST.lock().unwrap().replace(AnnouncedList {
+                conn_id,
+                file_descriptor_id,
+            });
+            let request = ClipboardFile::FormatDataRequest {
+                requested_format_id: file_descriptor_id,
+            };
+            if let Err(e) = send_data(conn_id, request) {
+                log::warn!("failed to request the copied file list, pasting lazily: {e}");
+                ANNOUNCED_LIST.lock().unwrap().take();
+                autoreleasepool(|_| {
+                    self.set_clipboard_item(tx_handle, conn_id, file_descriptor_id)
+                })?;
+            }
         } else {
             return Err(CliprdrError::CommonError {
                 description: "pasteboard context is not inited".to_string(),
             });
         }
         Ok(())
+    }
+
+    /// The descriptors of a list the peer has just copied, before any paste.
+    fn handle_announced_list(
+        &self,
+        announced: AnnouncedList,
+        msg_flags: i32,
+        format_data: Vec<u8>,
+    ) -> Result<(), CliprdrError> {
+        if msg_flags != 0x1 {
+            return Err(CliprdrError::InvalidRequest {
+                description: format!("clipboard format data failed, msg_flags: {msg_flags}"),
+            });
+        }
+        let files = FileDescription::parse_file_descriptors(format_data, announced.conn_id)?;
+        if files.is_empty() {
+            return Ok(());
+        }
+        let total_size = files
+            .iter()
+            .fold(0u64, |total, file| total.saturating_add(file.size));
+        if total_size > DOWNLOAD_AHEAD_LIMIT {
+            log::info!("copied files are {total_size} bytes, they are downloaded when pasted in Finder");
+            return self.set_lazy_clipboard_item(announced.conn_id, announced.file_descriptor_id);
+        }
+        let target_dir = match new_download_ahead_dir(&download_ahead_root()) {
+            Ok(dir) => dir,
+            Err(e) => {
+                log::warn!("no directory to download copied files into, pasting lazily: {e}");
+                return self
+                    .set_lazy_clipboard_item(announced.conn_id, announced.file_descriptor_id);
+            }
+        };
+        let mut task_lock = self.paste_task.lock().unwrap();
+        DOWNLOAD_AHEAD_ACTIVE.store(true, Ordering::SeqCst);
+        if !task_lock.start_with(
+            target_dir.clone(),
+            files,
+            None,
+            Some(Box::new(publish_downloaded_files)),
+        ) {
+            DOWNLOAD_AHEAD_ACTIVE.store(false, Ordering::SeqCst);
+            std::fs::remove_dir_all(&target_dir).ok();
+            return Err(CliprdrError::CommonError {
+                description: "previous file paste task is not finished".to_string(),
+            });
+        }
+        Ok(())
+    }
+
+    fn set_lazy_clipboard_item(
+        &self,
+        conn_id: i32,
+        file_descriptor_id: i32,
+    ) -> Result<(), CliprdrError> {
+        let Some(tx_handle) = self.tx_handle.as_ref() else {
+            return Err(CliprdrError::CommonError {
+                description: "pasteboard context is not inited".to_string(),
+            });
+        };
+        autoreleasepool(|_| self.set_clipboard_item(tx_handle, conn_id, file_descriptor_id))
     }
 
     fn set_clipboard_item(
@@ -318,6 +431,17 @@ impl PasteboardContext {
         format_data: Vec<u8>,
     ) -> Result<(), CliprdrError> {
         log::debug!("handle format data response, msg_flags: {msg_flags}");
+        let announced = {
+            let mut lock = ANNOUNCED_LIST.lock().unwrap();
+            if lock.as_ref().is_some_and(|list| list.conn_id == conn_id) {
+                lock.take()
+            } else {
+                None
+            }
+        };
+        if let Some(announced) = announced {
+            return self.handle_announced_list(announced, msg_flags, format_data);
+        }
         if msg_flags != 0x1 {
             remove_paste_placeholder();
             return Err(CliprdrError::InvalidRequest {
@@ -352,6 +476,7 @@ impl PasteboardContext {
         match FileDescription::parse_file_descriptors(format_data, conn_id) {
             Ok(files) => {
                 let placeholder = take_paste_placeholder();
+                DOWNLOAD_AHEAD_ACTIVE.store(false, Ordering::SeqCst);
                 if !task_lock.start(target_dir, files, placeholder.clone()) {
                     if let Some(path) = placeholder {
                         std::fs::remove_file(path).ok();
@@ -397,6 +522,113 @@ impl PasteboardContext {
             ret
         );
     }
+}
+
+fn download_ahead_root() -> PathBuf {
+    std::env::temp_dir().join(DOWNLOAD_AHEAD_DIR)
+}
+
+/// A new, empty directory for one copied list, so every file keeps the name it
+/// has on the peer. The oldest earlier directories are removed first.
+fn new_download_ahead_dir(root: &Path) -> io::Result<PathBuf> {
+    use std::os::unix::fs::PermissionsExt;
+
+    std::fs::create_dir_all(root)?;
+    // Copied files are the user's own; other accounts on this Mac do not read them.
+    std::fs::set_permissions(root, std::fs::Permissions::from_mode(0o700)).ok();
+    let mut earlier: Vec<(SystemTime, PathBuf)> = std::fs::read_dir(root)?
+        .flatten()
+        .filter(|entry| entry.path().is_dir())
+        .map(|entry| {
+            let modified = entry
+                .metadata()
+                .and_then(|meta| meta.modified())
+                .unwrap_or(SystemTime::UNIX_EPOCH);
+            (modified, entry.path())
+        })
+        .collect();
+    earlier.sort_by(|a, b| b.0.cmp(&a.0));
+    for (_, path) in earlier.into_iter().skip(DOWNLOAD_AHEAD_KEPT) {
+        std::fs::remove_dir_all(path).ok();
+    }
+    let dir = root.join(uuid::Uuid::new_v4().to_string());
+    std::fs::create_dir(&dir)?;
+    Ok(dir)
+}
+
+/// What the user copied: the files and folders at the top of the list. The
+/// rest of the list is what is inside those folders.
+fn top_level_paths(dir: &Path, files: &[FileDescription]) -> Vec<PathBuf> {
+    let mut names: Vec<String> = Vec::new();
+    for file in files {
+        let name = file.name.to_string_lossy();
+        let Some(first) = name.split(['/', '\\']).find(|part| !part.is_empty()) else {
+            continue;
+        };
+        if !names.iter().any(|known| known == first) {
+            names.push(first.to_owned());
+        }
+    }
+    names
+        .into_iter()
+        .map(|name| dir.join(name))
+        .filter(|path| path.exists())
+        .collect()
+}
+
+fn publish_downloaded_files(dir: &Path, files: &[FileDescription]) {
+    DOWNLOAD_AHEAD_ACTIVE.store(false, Ordering::SeqCst);
+    let paths = top_level_paths(dir, files);
+    if paths.is_empty() {
+        log::warn!("copied files were downloaded but none is in {}", dir.display());
+        return;
+    }
+    match autoreleasepool(|_| write_file_urls(&paths)) {
+        Ok(()) => log::info!("{} copied item(s) are ready to paste", paths.len()),
+        Err(e) => log::error!("failed to put the copied files on the pasteboard: {e}"),
+    }
+}
+
+/// Puts real files on the general pasteboard, each as its own item. The owner
+/// type marks them as ours, so they are not sent back to the peer as a copy
+/// made on this side, see `has_rustdesk_downloaded_files`.
+fn write_file_urls(paths: &[PathBuf]) -> Result<(), CliprdrError> {
+    unsafe {
+        let pasteboard: Option<Id<NSPasteboard>> =
+            msg_send_id![NSPasteboard::class(), generalPasteboard];
+        let Some(pasteboard) = pasteboard else {
+            return Err(CliprdrError::CommonError {
+                description: "failed to get general pasteboard".to_string(),
+            });
+        };
+        let mut items = Vec::new();
+        for path in paths {
+            // NSURL does the percent-encoding a name with spaces or non-ASCII needs.
+            let url = NSURL::fileURLWithPath(&NSString::from_str(&path.to_string_lossy()));
+            let Some(text) = url.absoluteString() else {
+                continue;
+            };
+            let item = objc2_app_kit::NSPasteboardItem::new();
+            item.setString_forType(&text, &NSPasteboardTypeFileURL);
+            item.setString_forType(
+                &NSString::from_str(""),
+                &NSString::from_str(RUSTDESK_DOWNLOADED_FILE_OWNER_TYPE),
+            );
+            items.push(item);
+        }
+        if items.is_empty() {
+            return Err(CliprdrError::CommonError {
+                description: "no file url to write".to_string(),
+            });
+        }
+        pasteboard.clearContents();
+        if !pasteboard.writeObjects(&Id::cast(NSArray::from_vec(items))) {
+            return Err(CliprdrError::CommonError {
+                description: "failed to write objects".to_string(),
+            });
+        }
+    }
+    Ok(())
 }
 
 fn take_paste_placeholder() -> Option<PathBuf> {
@@ -446,7 +678,31 @@ fn handle_paste_result(task_info: &PasteObserverInfo) {
     let data = ClipboardFile::FormatDataRequest {
         requested_format_id: task_info.file_descriptor_id,
     };
-    allow_err!(send_data(task_info.conn_id as _, data));
+    if let Err(e) = send_data(task_info.conn_id as _, data) {
+        log::error!("failed to ask for the pasted file list: {e}");
+        remove_paste_placeholder();
+        return;
+    }
+    expire_unanswered_paste(task_info.target_path.clone(), PASTE_LIST_WAIT);
+}
+
+/// A peer that never answers the file list request, or a session that ended
+/// before it did, left the hidden placeholder in the folder for good.
+const PASTE_LIST_WAIT: Duration = Duration::from_secs(30);
+
+fn expire_unanswered_paste(target_path: String, after: Duration) {
+    thread::spawn(move || {
+        thread::sleep(after);
+        let unanswered = PASTE_OBSERVER_INFO
+            .lock()
+            .unwrap()
+            .as_ref()
+            .is_some_and(|info| info.target_path == target_path);
+        if unanswered {
+            log::warn!("the peer did not send the pasted file list, removing {target_path}");
+            remove_paste_placeholder();
+        }
+    });
 }
 
 #[inline]
@@ -473,6 +729,26 @@ pub fn create_pasteboard_context() -> ResultType<Box<PasteboardContext>> {
 }
 
 pub fn has_rustdesk_file_url_owner() -> bool {
+    pasteboard_has_type(RUSTDESK_FILE_URL_OWNER_TYPE)
+}
+
+/// Whether the pasteboard holds files this process downloaded from the peer.
+/// They came from the peer, so they are not offered back to it.
+pub fn has_rustdesk_downloaded_files() -> bool {
+    pasteboard_has_type(RUSTDESK_DOWNLOADED_FILE_OWNER_TYPE)
+}
+
+/// Whether a file URL points into the directory copied files are downloaded to.
+pub fn is_downloaded_file_url(url: &str) -> bool {
+    let marker = format!("/{DOWNLOAD_AHEAD_DIR}/");
+    url.find(&marker)
+        .map(|at| &url[at + marker.len()..])
+        .and_then(|rest| rest.split('/').next())
+        .map(|id| id.parse::<uuid::Uuid>().is_ok())
+        .unwrap_or(false)
+}
+
+fn pasteboard_has_type(wanted: &str) -> bool {
     autoreleasepool(|_| unsafe {
         let Some(pasteboard): Option<Id<NSPasteboard>> =
             msg_send_id![NSPasteboard::class(), generalPasteboard]
@@ -483,9 +759,7 @@ pub fn has_rustdesk_file_url_owner() -> bool {
             return false;
         };
         items.iter().any(|item| {
-            item.types()
-                .iter()
-                .any(|ty| ty.to_string() == RUSTDESK_FILE_URL_OWNER_TYPE)
+            item.types().iter().any(|ty| ty.to_string() == wanted)
         })
     })
 }
@@ -493,9 +767,161 @@ pub fn has_rustdesk_file_url_owner() -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::platform::unix::FileType;
+
+    // Both pasteboard tests write to the one general pasteboard.
+    static PASTEBOARD_TEST: Mutex<()> = Mutex::new(());
+
+    #[test]
+    fn an_unanswered_paste_does_not_leave_its_placeholder() {
+        let _lock = PASTEBOARD_TEST.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let dir = std::env::temp_dir().join(format!("rd-paste-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let unanswered = dir.join(".rustdesk_unanswered");
+        let answered = dir.join(".rustdesk_answered");
+        std::fs::write(&unanswered, b"").unwrap();
+        std::fs::write(&answered, b"").unwrap();
+
+        PASTE_OBSERVER_INFO.lock().unwrap().replace(PasteObserverInfo {
+            target_path: unanswered.to_string_lossy().to_string(),
+            ..Default::default()
+        });
+        expire_unanswered_paste(
+            unanswered.to_string_lossy().to_string(),
+            Duration::from_millis(50),
+        );
+        // A list that arrived in time took the placeholder over: the wait for
+        // an earlier paste leaves it alone.
+        expire_unanswered_paste(
+            answered.to_string_lossy().to_string(),
+            Duration::from_millis(50),
+        );
+        std::thread::sleep(Duration::from_millis(500));
+        assert!(!unanswered.exists());
+        assert!(answered.exists());
+        assert!(PASTE_OBSERVER_INFO.lock().unwrap().is_none());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    fn description(name: &str, kind: FileType, size: u64) -> FileDescription {
+        FileDescription {
+            conn_id: 0,
+            name: PathBuf::from(name),
+            kind,
+            atime: SystemTime::UNIX_EPOCH,
+            last_modified: SystemTime::UNIX_EPOCH,
+            last_metadata_changed: SystemTime::UNIX_EPOCH,
+            creation_time: SystemTime::UNIX_EPOCH,
+            size,
+            perm: 0,
+            clip_data_id: 0,
+        }
+    }
+
+    struct TempDir(PathBuf);
+    impl TempDir {
+        fn new() -> Self {
+            let path = std::env::temp_dir().join(format!("rd-test-{}", uuid::Uuid::new_v4()));
+            std::fs::create_dir_all(&path).unwrap();
+            Self(path)
+        }
+    }
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            std::fs::remove_dir_all(&self.0).ok();
+        }
+    }
+
+    #[test]
+    fn copied_items_are_the_top_of_the_list() {
+        let temp = TempDir::new();
+        std::fs::create_dir_all(temp.0.join("项目 资料/sub")).unwrap();
+        std::fs::write(temp.0.join("项目 资料/sub/a.txt"), b"a").unwrap();
+        std::fs::write(temp.0.join("报告 (final).docx"), b"b").unwrap();
+        let files = vec![
+            description("项目 资料", FileType::Directory, 0),
+            description("项目 资料/sub", FileType::Directory, 0),
+            description("项目 资料/sub/a.txt", FileType::File, 1),
+            description("报告 (final).docx", FileType::File, 1),
+            description("never-arrived.txt", FileType::File, 1),
+        ];
+        assert_eq!(
+            top_level_paths(&temp.0, &files),
+            vec![temp.0.join("项目 资料"), temp.0.join("报告 (final).docx")]
+        );
+    }
+
+    #[test]
+    fn each_copy_gets_an_empty_directory_and_old_ones_go() {
+        let temp = TempDir::new();
+        let root = temp.0.join("cache");
+        let mut made = Vec::new();
+        for _ in 0..(DOWNLOAD_AHEAD_KEPT + 3) {
+            let dir = new_download_ahead_dir(&root).unwrap();
+            assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
+            std::fs::write(dir.join("f.txt"), b"x").unwrap();
+            made.push(dir);
+            // Directory times have to differ for the oldest to be the ones removed.
+            thread::sleep(Duration::from_millis(20));
+        }
+        let left = std::fs::read_dir(&root).unwrap().count();
+        // The newest one, plus the kept earlier ones as of its creation.
+        assert_eq!(left, DOWNLOAD_AHEAD_KEPT + 1);
+        assert!(made.last().unwrap().exists());
+        assert!(!made[0].exists());
+    }
+
+    #[test]
+    fn downloaded_files_are_published_under_their_own_names() {
+        let _lock = PASTEBOARD_TEST.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let temp = TempDir::new();
+        let file = temp.0.join("报告 (final).docx");
+        std::fs::write(&file, b"content").unwrap();
+        let other = temp.0.join("b.png");
+        std::fs::write(&other, b"png").unwrap();
+        let files = vec![
+            description("报告 (final).docx", FileType::File, 7),
+            description("b.png", FileType::File, 3),
+        ];
+
+        DOWNLOAD_AHEAD_ACTIVE.store(true, Ordering::SeqCst);
+        publish_downloaded_files(&temp.0, &files);
+        assert!(!DOWNLOAD_AHEAD_ACTIVE.load(Ordering::SeqCst));
+
+        // Ours, so the local clipboard watcher does not offer them back to the peer.
+        // Not the placeholder's mark, which would have them wiped when the session ends.
+        assert!(has_rustdesk_downloaded_files());
+        assert!(!has_rustdesk_file_url_owner());
+        let read: Vec<PathBuf> = autoreleasepool(|_| unsafe {
+            let pasteboard: Option<Id<NSPasteboard>> =
+                msg_send_id![NSPasteboard::class(), generalPasteboard];
+            let items = pasteboard.unwrap().pasteboardItems().unwrap();
+            items
+                .iter()
+                .filter_map(|item| item.stringForType(&NSPasteboardTypeFileURL))
+                .filter_map(|text| NSURL::URLWithString(&text))
+                .filter_map(|url| url.path())
+                .map(|path| PathBuf::from(path.to_string()))
+                .collect()
+        });
+        // What any other app reads back is the real file, with its real name.
+        assert_eq!(read.len(), 2);
+        let published = new_download_ahead_dir(&temp.0.join("cache")).unwrap();
+        let url = format!("file://{}/a%20b.txt", published.to_string_lossy());
+        assert!(!is_downloaded_file_url(&url));
+        let root = temp.0.join(DOWNLOAD_AHEAD_DIR);
+        let published = new_download_ahead_dir(&root).unwrap();
+        let url = format!("file://{}/a%20b.txt", published.to_string_lossy());
+        assert!(is_downloaded_file_url(&url));
+        assert!(!is_downloaded_file_url("file:///Users/me/rustdesk-clipboard-files/notes/a.txt"));
+        assert_eq!(read[0].file_name(), file.file_name());
+        assert_eq!(std::fs::read(&read[0]).unwrap(), b"content");
+        assert_eq!(read[1].file_name(), other.file_name());
+    }
 
     #[test]
     fn ownership_check_skips_lazy_provider_until_external_read() {
+        let _lock = PASTEBOARD_TEST.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         struct TempFileGuard(String);
         impl Drop for TempFileGuard {
             fn drop(&mut self) {

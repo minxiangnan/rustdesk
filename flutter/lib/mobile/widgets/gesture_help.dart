@@ -76,6 +76,8 @@ class _GestureHelpState extends State<GestureHelp> {
   @override
   Widget build(BuildContext context) {
     final size = MediaQuery.of(context).size;
+    final twoFingerScrolls =
+        widget.inputModel?.mobileTwoFingerScrollSupported ?? false;
     final space = 12.0;
     var width = size.width - 2 * space;
     final minWidth = 90;
@@ -305,7 +307,9 @@ class _GestureHelpState extends State<GestureHelp> {
                               width,
                               GestureIcons.iconGestureFDrag,
                               translate("Two-Finger Move"),
-                              translate("Canvas Move")),
+                              translate(twoFingerScrolls
+                                  ? "two-finger-move-touch-tip"
+                                  : "Canvas Move")),
                           GestureInfo(
                               width,
                               GestureIcons.iconGesturePinch,
@@ -328,16 +332,19 @@ class _GestureHelpState extends State<GestureHelp> {
                               GestureIcons.iconGestureFSwipeRight,
                               translate("Double Tap & Move"),
                               translate("Mouse Drag")),
-                          GestureInfo(
-                              width,
-                              GestureIcons.iconGestureFThreeFingers,
-                              translate("Three-Finger vertically"),
-                              translate("Mouse Wheel")),
+                          if (!twoFingerScrolls)
+                            GestureInfo(
+                                width,
+                                GestureIcons.iconGestureFThreeFingers,
+                                translate("Three-Finger vertically"),
+                                translate("Mouse Wheel")),
                           GestureInfo(
                               width,
                               GestureIcons.iconGestureFDrag,
                               translate("Two-Finger Move"),
-                              translate("Canvas Move")),
+                              translate(twoFingerScrolls
+                                  ? "Mouse Wheel"
+                                  : "Canvas Move")),
                           GestureInfo(
                               width,
                               GestureIcons.iconGesturePinch,

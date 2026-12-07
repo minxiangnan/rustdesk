@@ -67,6 +67,15 @@ impl ContextSend {
         Ok(())
     }
 
+    /// Progress of the paste task, if there is a context and it has had a task.
+    pub fn progress_percent() -> Option<crate::ProgressPercent> {
+        CONTEXT_SEND
+            .lock()
+            .unwrap()
+            .as_ref()
+            .and_then(|context| context.get_progress_percent())
+    }
+
     pub fn proc<F: FnOnce(&mut Box<dyn CliprdrServiceContext>) -> ResultType<()>>(
         f: F,
     ) -> ResultType<()> {

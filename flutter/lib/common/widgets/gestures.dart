@@ -795,3 +795,61 @@ RawGestureDetector getMixinGestureDetector({
         }),
       });
 }
+
+/// What two fingers on a phone or tablet are doing: spreading or closing is a
+/// zoom, moving together is a drag. Decided once per gesture, like a laptop
+/// trackpad, so a scroll does not turn into a zoom halfway.
+enum TwoFingerIntent { undecided, zoom, drag }
+
+class TwoFingerIntentTracker {
+  /// A change of the finger spread that is a zoom.
+  static const double zoomThreshold = 0.06;
+
+  /// Movement of the fingers' midpoint, in logical pixels, that is a drag.
+  static const double dragThreshold = 10.0;
+
+  TwoFingerIntent _intent = TwoFingerIntent.undecided;
+  Offset _pending = Offset.zero;
+
+  TwoFingerIntent get intent => _intent;
+
+  void reset() {
+    _intent = TwoFingerIntent.undecided;
+    _pending = Offset.zero;
+  }
+
+  /// [scale] is the spread relative to the start of the gesture and
+  /// [focalDelta] the midpoint movement since the last update.
+  TwoFingerIntent update(double scale, Offset focalDelta) {
+    if (_intent != TwoFingerIntent.undecided) return _intent;
+    _pending += focalDelta;
+    if ((scale - 1).abs() >= zoomThreshold) {
+      _intent = TwoFingerIntent.zoom;
+    } else if (_pending.distance >= dragThreshold) {
+      _intent = TwoFingerIntent.drag;
+    }
+    return _intent;
+  }
+
+  /// The midpoint movement made while the intent was undecided, which the
+  /// update that decides it has to apply as well.
+  Offset takePending() {
+    final pending = _pending;
+    _pending = Offset.zero;
+    return pending;
+  }
+}
+
+/// Pointer ballistics for moving the remote cursor with one finger, given the
+/// finger speed in logical pixels per millisecond. Slow movement is scaled
+/// down to place the cursor precisely, fast movement up to cross the screen,
+/// and an ordinary speed moves it about as far as the finger.
+double mobileCursorGain(double dpPerMs) {
+  const slow = 0.1;
+  const fast = 1.5;
+  const minGain = 0.6;
+  const maxGain = 1.8;
+  if (dpPerMs <= slow) return minGain;
+  if (dpPerMs >= fast) return maxGain;
+  return minGain + (maxGain - minGain) * (dpPerMs - slow) / (fast - slow);
+}

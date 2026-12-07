@@ -1,6 +1,6 @@
 use super::HbbHttpResponse;
 use crate::hbbs_http::create_http_client_with_url;
-use hbb_common::{config::LocalConfig, log, ResultType};
+use hbb_common::{log, ResultType};
 use serde_derive::{Deserialize, Serialize};
 use serde_repr::{Deserialize_repr, Serialize_repr};
 use std::{
@@ -303,11 +303,14 @@ impl OidcSession {
                     }
                     if auth_body.r#type == "access_token" {
                         if remember_me {
-                            LocalConfig::set_option(
+                            // Through the same setter as a password sign-in, so the
+                            // server process gets the token for same-account trust now
+                            // rather than at the next account refresh.
+                            crate::ui_interface::set_local_option(
                                 "access_token".to_owned(),
                                 auth_body.access_token.clone(),
                             );
-                            LocalConfig::set_option(
+                            crate::ui_interface::set_local_option(
                                 "user_info".to_owned(),
                                 serde_json::json!({
                                     "name": auth_body.user.name,

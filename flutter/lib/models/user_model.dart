@@ -190,8 +190,10 @@ class UserModel {
   }
 
   /// throw [RequestException]
-  Future<LoginResponse> login(LoginRequest loginRequest) async {
-    final url = await bind.mainGetApiServer();
+  /// [apiServer] is an address typed at sign-in, before it is saved.
+  Future<LoginResponse> login(LoginRequest loginRequest,
+      {String? apiServer}) async {
+    final url = apiServer ?? await bind.mainGetApiServer();
     final resp = await http.post(Uri.parse('$url/api/login'),
         headers: {'Content-Type': 'application/json'},
         body: jsonEncode(loginRequest.toJson()));

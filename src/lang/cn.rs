@@ -833,5 +833,13 @@ pub static ref T: std::collections::HashMap<&'static str, &'static str> =
         ("Keyboard mode", "键盘模式"),
         ("Enable Unicode input", "启用 Unicode 输入"),
         ("unicode-input-tip", "捕获 KeePassXC 自动输入等工具发送的 Unicode 文本。需要使用输入源 1。"),
+        ("Receiving copied files", "正在接收复制的文件"),
+        ("Copied files are ready to paste", "文件已就绪，可以粘贴"),
+        ("Receiving copied files was canceled", "已取消接收复制的文件"),
+        ("Failed to receive copied files", "接收复制的文件失败"),
+        ("account-server-config-applied-tip", "已按账号服务器自动配置 ID 服务器、中继服务器和 Key"),
+        ("account-server-unreachable-tip", "已登录，但这台设备连不上 {}。如果它和服务器在同一个局域网，这可能是正常的，会自动改走内网地址；否则请检查服务器的 21115 到 21117 端口是否已开放并转发。"),
+        ("account-server-not-https-tip", "服务器地址不是 https，没有自动配置 ID 服务器、中继服务器和 Key"),
+        ("two-finger-move-touch-tip", "滚动；放大时移动画布"),
     ].iter().cloned().collect();
 }

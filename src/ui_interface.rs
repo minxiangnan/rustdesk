@@ -262,15 +262,29 @@ pub fn set_local_option(key: String, value: String) {
     if key == "access_token" {
         set_option(crate::account_trust::OPTION_TOKEN.to_owned(), value.clone());
         if value.is_empty() {
+            // Signing out, or a session the server no longer accepts, ends the pin.
             set_option(crate::account_trust::OPTION_PUBKEY.to_owned(), String::new());
         } else {
             crate::account_trust::spawn_push_current();
         }
     } else if key == "user_info" {
-        set_option(
-            crate::account_trust::OPTION_PUBKEY.to_owned(),
-            crate::account_trust::pubkey_from_user_info(&value),
-        );
+        // The trust key is pinned by the first user_info after a sign-out, which is the one
+        // a sign-in writes (the client stores user_info before the token, so the pin cannot
+        // hang on the token changing). user_info is also rewritten by every /api/currentUser
+        // refresh; taking the key from those let a rewritten response swap the key that
+        // trust tokens are checked against, and a response without the field blanked it.
+        // A server whose trust key was replaced needs a sign-out and sign-in on each device.
+        let offered = crate::account_trust::pubkey_from_user_info(&value);
+        if !offered.is_empty() && get_option(crate::account_trust::OPTION_PUBKEY).is_empty() {
+            set_option(crate::account_trust::OPTION_PUBKEY.to_owned(), offered);
+        }
+        // The server process holds a copy of the access token for trust. A device signed
+        // in before it was handed over, or whose server config was reset, gets it back
+        // with the next account refresh instead of only at the next sign-in.
+        let access = LocalConfig::get_option("access_token");
+        if !access.is_empty() && get_option(crate::account_trust::OPTION_TOKEN) != access {
+            set_option(crate::account_trust::OPTION_TOKEN.to_owned(), access);
+        }
     }
     LocalConfig::set_option(key, value);
 }
