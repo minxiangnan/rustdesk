@@ -945,6 +945,7 @@ async fn handle(data: Data, stream: &mut Connection) {
             None => {
                 allow_err!(stream.send(&Data::Socks(Config::get_socks())).await);
             }
+            Some(_) if crate::common::private_server_enabled() => {}
             Some(data) => {
                 let _nat = CheckTestNatType::new();
                 if data.proxy.is_empty() {

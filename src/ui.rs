@@ -592,6 +592,9 @@ impl UI {
     }
 
     fn open_url(&self, url: String) {
+        if crate::common::private_server_enabled() && !crate::common::is_private_https_url(&url) {
+            return;
+        }
         #[cfg(windows)]
         let p = "explorer";
         #[cfg(target_os = "macos")]

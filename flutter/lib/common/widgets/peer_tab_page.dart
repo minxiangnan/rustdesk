@@ -21,7 +21,7 @@ import 'package:flutter_svg/flutter_svg.dart';
 import 'package:get/get.dart';
 import 'package:provider/provider.dart';
 import 'package:pull_down_button/pull_down_button.dart';
-import 'package:url_launcher/url_launcher_string.dart';
+import 'package:flutter_hbb/utils/private_network.dart';
 
 import '../../common.dart';
 import '../../models/platform_model.dart';
@@ -560,9 +560,7 @@ class _PeerTabPageState extends State<PeerTabPage>
         ),
         onTap: () async {
           final url = await bind.mainGetApiServer();
-          if (await canLaunchUrlString(url)) {
-            launchUrlString(url);
-          }
+          await launchUrlString(url);
         });
   }
 

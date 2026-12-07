@@ -4,6 +4,7 @@ import 'package:flutter_hbb/consts.dart';
 import 'package:http/http.dart' as http;
 import '../models/platform_model.dart';
 import 'package:flutter_hbb/common.dart';
+import 'private_network.dart';
 export 'package:http/http.dart' show Response;
 
 enum HttpMethod { get, post, put, delete }
@@ -15,6 +16,9 @@ class HttpService {
     Map<String, String>? headers,
     dynamic body,
   }) async {
+    if (privateNetworkEnabled && !isPrivateApiUrl(url)) {
+      throw ArgumentError('Only the private HTTPS API is allowed');
+    }
     headers ??= {'Content-Type': 'application/json'};
 
     // Use Rust HTTP implementation for non-web platforms for consistency.
@@ -59,33 +63,16 @@ class HttpService {
   }) async {
     final client = http.Client();
     try {
-      var response = http.Response('', 400);
-
-      switch (method) {
-        case HttpMethod.get:
-          response =
-              await client.get(url, headers: headers).timeout(_requestTimeout);
-          break;
-        case HttpMethod.post:
-          response = await client
-              .post(url, headers: headers, body: body)
-              .timeout(_requestTimeout);
-          break;
-        case HttpMethod.put:
-          response = await client
-              .put(url, headers: headers, body: body)
-              .timeout(_requestTimeout);
-          break;
-        case HttpMethod.delete:
-          response = await client
-              .delete(url, headers: headers, body: body)
-              .timeout(_requestTimeout);
-          break;
-        default:
-          throw Exception('Unsupported HTTP method');
-      }
-
-      return response;
+      final request = http.Request(method.name.toUpperCase(), url)
+        ..followRedirects = !privateNetworkEnabled
+        ..headers.addAll(headers ?? {});
+      if (body is String) request.body = body;
+      if (body is List<int>) request.bodyBytes = body;
+      if (body is Map<String, String>) request.bodyFields = body;
+      return await client
+          .send(request)
+          .then(http.Response.fromStream)
+          .timeout(_requestTimeout);
     } finally {
       client.close();
     }

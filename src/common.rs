@@ -798,6 +798,13 @@ async fn test_nat_type_() -> ResultType<bool> {
 }
 
 pub async fn get_rendezvous_server(ms_timeout: u64) -> (String, Vec<String>, bool) {
+    if private_server_enabled() {
+        return (
+            format!("{PRIVATE_SERVER_HOST}:{}", config::RENDEZVOUS_PORT),
+            Vec::new(),
+            true,
+        );
+    }
     #[cfg(any(target_os = "android", target_os = "ios"))]
     let (mut a, mut b) = get_rendezvous_server_(ms_timeout);
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
@@ -1186,7 +1193,7 @@ fn process_software_update_check_response(bytes: Bytes) -> ResultType<()> {
 // Because the url is always `https://api.rustdesk.com/version/latest`.
 #[tokio::main(flavor = "current_thread")]
 pub async fn do_check_software_update() -> hbb_common::ResultType<()> {
-    if config::OVERWRITE_SETTINGS.read().unwrap().contains_key("api-server") {
+    if private_server_enabled() {
         clear_software_update_url();
         return Ok(());
     }
@@ -1264,6 +1271,9 @@ pub fn is_setup(name: &str) -> bool {
 }
 
 pub fn get_custom_rendezvous_server(custom: String) -> String {
+    if private_server_enabled() {
+        return PRIVATE_SERVER_HOST.to_owned();
+    }
     #[cfg(windows)]
     if let Ok(lic) = crate::platform::windows::get_license_from_exe_name() {
         if !lic.host.is_empty() {
@@ -1298,8 +1308,8 @@ pub fn get_api_server(api: String, custom: String) -> String {
 }
 
 fn get_api_server_(api: String, custom: String) -> String {
-    if let Some(url) = config::OVERWRITE_SETTINGS.read().unwrap().get("api-server") {
-        return url.clone();
+    if private_server_enabled() {
+        return PRIVATE_API_SERVER.to_owned();
     }
     #[cfg(windows)]
     if let Ok(lic) = crate::platform::windows::get_license_from_exe_name() {
@@ -1362,7 +1372,7 @@ pub fn get_ipv6_punch_enabled() -> bool {
 }
 
 pub fn get_webrtc_enabled() -> bool {
-    config::option2bool(
+    !private_server_enabled() && config::option2bool(
         keys::OPTION_ENABLE_WEBRTC,
         &get_local_option(keys::OPTION_ENABLE_WEBRTC),
     )
@@ -1734,6 +1744,9 @@ pub async fn post_request_with_status(
     body: String,
     header: &str,
 ) -> ResultType<(u16, String)> {
+    if private_server_enabled() && !is_private_https_url(&url) {
+        bail!("Only the private HTTPS API is allowed");
+    }
     if should_use_raw_tcp_for_api(&url) {
         return post_request_via_tcp_proxy_status(&url, &body, header).await;
     }
@@ -2025,6 +2038,9 @@ pub async fn http_request_sync(
     body: Option<String>,
     header: String,
 ) -> ResultType<String> {
+    if private_server_enabled() && !is_private_https_url(&url) {
+        bail!("Only the private HTTPS API is allowed");
+    }
     with_tcp_proxy_fallback(
         &url,
         &method,
@@ -2177,9 +2193,11 @@ pub fn decode64<T: AsRef<[u8]>>(input: T) -> Result<Vec<u8>, base64::DecodeError
 
 pub async fn get_key(sync: bool) -> String {
     #[cfg(windows)]
-    if let Ok(lic) = crate::platform::windows::get_license_from_exe_name() {
-        if !lic.key.is_empty() {
-            return lic.key;
+    if !private_server_enabled() {
+        if let Ok(lic) = crate::platform::windows::get_license_from_exe_name() {
+            if !lic.key.is_empty() {
+                return lic.key;
+            }
         }
     }
     #[cfg(target_os = "ios")]
@@ -2191,7 +2209,7 @@ pub async fn get_key(sync: bool) -> String {
         let mut options = crate::ipc::get_options_async().await;
         options.remove("key").unwrap_or_default()
     };
-    if key.is_empty() {
+    if key.is_empty() && !private_server_enabled() {
         key = config::RS_PUB_KEY.to_owned();
     }
     key
@@ -2526,16 +2544,52 @@ pub fn rustdesk_interval(i: Interval) -> ThrottledInterval {
     ThrottledInterval::new(i)
 }
 
+pub const PRIVATE_SERVER_HOST: &str = "rustdesk.cn60.monite.cn";
+pub const PRIVATE_API_SERVER: &str = "https://rustdesk.cn60.monite.cn:8443";
+
+pub fn private_server_enabled() -> bool {
+    get_builtin_option("private-server-domain") == PRIVATE_SERVER_HOST
+}
+
+pub fn is_private_https_url(value: &str) -> bool {
+    url::Url::parse(value).ok().is_some_and(|url| {
+        url.scheme() == "https"
+            && url.host_str() == Some(PRIVATE_SERVER_HOST)
+            && url.port() == Some(8443)
+            && url.username().is_empty()
+            && url.password().is_none()
+    })
+}
+
+pub fn check_private_relay(relay: &str) -> ResultType<()> {
+    if private_server_enabled()
+        && socket_client::check_port(relay, config::RELAY_PORT)
+            != format!("{PRIVATE_SERVER_HOST}:{}", config::RELAY_PORT)
+    {
+        bail!("Only the configured private relay is allowed");
+    }
+    Ok(())
+}
+
 pub fn load_custom_client() {
-    // Only the HTTPS account endpoint is fixed. The authenticated client-config
-    // response supplies the actual rendezvous host, relay and signing key.
-    config::OVERWRITE_SETTINGS.write().unwrap().insert(
-        "api-server".into(), "https://rustdesk.cn60.monite.cn:8443".into(),
-    );
-    *config::PROD_RENDEZVOUS_SERVER.write().unwrap() = "127.0.0.1".into();
-    config::BUILTIN_SETTINGS.write().unwrap().insert(
-        keys::OPTION_HIDE_SERVER_SETTINGS.to_owned(), "Y".to_owned(),
-    );
+    // The client shares one hostname across HTTPS, rendezvous and relay.
+    // The authenticated client-config response supplies the signing key.
+    Config::set_socks(None);
+    config::OVERWRITE_SETTINGS.write().unwrap().extend([
+        ("api-server".into(), PRIVATE_API_SERVER.into()),
+        (keys::OPTION_ALLOW_AUTO_UPDATE.into(), "N".into()),
+        (keys::OPTION_ALLOW_WEBSOCKET.into(), "N".into()),
+    ]);
+    config::OVERWRITE_LOCAL_SETTINGS
+        .write()
+        .unwrap()
+        .insert(keys::OPTION_ENABLE_CHECK_UPDATE.into(), "N".into());
+    *config::EXE_RENDEZVOUS_SERVER.write().unwrap() = PRIVATE_SERVER_HOST.into();
+    config::BUILTIN_SETTINGS.write().unwrap().extend([
+        ("private-server-domain".into(), PRIVATE_SERVER_HOST.into()),
+        (keys::OPTION_HIDE_SERVER_SETTINGS.into(), "Y".into()),
+        (keys::OPTION_HIDE_PROXY_SETTINGS.into(), "Y".into()),
+    ]);
     #[cfg(debug_assertions)]
     if let Ok(data) = std::fs::read_to_string("./custom.txt") {
         read_custom_client(data.trim());
@@ -2891,6 +2945,9 @@ pub async fn test_ipv6() -> Option<tokio::task::JoinHandle<()>> {
     });
     */
 
+    if private_server_enabled() {
+        return None;
+    }
     Some(tokio::spawn(async {
         use hbb_common::futures::future::{select_ok, FutureExt};
         let tests = hbb_common::webrtc::WebRTCStream::default_stun_servers()
@@ -3309,6 +3366,23 @@ mod tests {
             get_api_server_("".to_owned(), "2001:db8::1".to_owned()),
             "http://[2001:db8::1]:21114"
         );
+    }
+
+    #[test]
+    fn private_api_uses_exact_https_origin() {
+        assert!(is_private_https_url(
+            "https://rustdesk.cn60.monite.cn:8443/api/client-config"
+        ));
+        for outside in [
+            "https://admin.rustdesk.com:8443/api/login",
+            "http://rustdesk.cn60.monite.cn:8443",
+            "https://rustdesk.cn60.monite.cn",
+            "https://rustdesk.cn60.monite.cn.example:8443",
+            "https://rustdesk.cn60.monite.cn@outside.example:8443",
+            "https://user@rustdesk.cn60.monite.cn:8443",
+        ] {
+            assert!(!is_private_https_url(outside), "{outside}");
+        }
     }
 
     #[test]

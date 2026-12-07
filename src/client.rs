@@ -456,6 +456,9 @@ impl Client {
         }
         // Allow connect to {domain}:{port}
         if hbb_common::is_domain_port_str(peer) {
+            if crate::common::private_server_enabled() {
+                bail!("Use an enrolled device ID");
+            }
             return Ok((
                 (
                     connect_tcp_local(peer, None, CONNECT_TIMEOUT).await?,
@@ -1908,6 +1911,7 @@ impl Client {
     ) -> ResultType<Stream> {
         crate::common::check_relay_uuid(&uuid)?;
         // The proxy's address family does not constrain the relay target.
+        crate::common::check_private_relay(&relay_server)?;
         let relay_server = check_port(relay_server, RELAY_PORT);
         let use_ws_proxy = Config::is_proxy() && is_ws_endpoint(&check_ws(&relay_server));
         let target = ipv4_to_ipv6(relay_server, ipv4 || use_ws_proxy);

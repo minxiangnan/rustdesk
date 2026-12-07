@@ -3,10 +3,11 @@ import 'dart:convert';
 import 'dart:io';
 
 import 'package:flutter/foundation.dart';
-import 'package:http/http.dart' as http;
 
 import '../common.dart';
 import '../consts.dart';
+import '../utils/http_service.dart' as http;
+import '../utils/private_network.dart';
 import 'platform_model.dart';
 
 const _kPublicApiServer = 'https://admin.rustdesk.com';
@@ -55,7 +56,7 @@ Future<bool> applyAccountServerConfig(String accessToken) async {
   if (isWeb) return true;
   final api = await bind.mainGetApiServer();
   final uri = Uri.tryParse(api);
-  if (uri == null || !_transportTrusted(uri)) return false;
+  if (uri == null || !isPrivateApiUrl(uri)) return false;
   final resp = await http.get(Uri.parse('$api/api/client-config'), headers: {
     'Authorization': 'Bearer $accessToken',
   }).timeout(const Duration(seconds: 10));
@@ -65,7 +66,11 @@ Future<bool> applyAccountServerConfig(String accessToken) async {
   final key = (body['key'] ?? '').toString().trim();
   final host = (body['host'] ?? '').toString().trim();
   final relay = (body['relay'] ?? '').toString().trim();
-  if (key.isEmpty || host.isEmpty || relay.isEmpty) return false;
+  if (key.isEmpty ||
+      host != privateServerHost ||
+      relay != '$privateServerHost:$_kRelayPort') {
+    return false;
+  }
   final current = [
     await bind.mainGetOption(key: 'custom-rendezvous-server'),
     await bind.mainGetOption(key: 'relay-server'),
@@ -84,23 +89,6 @@ Future<bool> applyAccountServerConfig(String accessToken) async {
     unawaited(_checkReachable(host, relay));
   }
   return true;
-}
-
-/// https, or plain http to this machine or the LAN.
-bool _transportTrusted(Uri uri) {
-  if (uri.scheme == 'https') return true;
-  if (uri.scheme != 'http') return false;
-  if (uri.host == 'localhost') return true;
-  final ip = InternetAddress.tryParse(uri.host);
-  if (ip == null) return false;
-  if (ip.isLoopback || ip.isLinkLocal) return true;
-  final b = ip.rawAddress;
-  if (ip.type == InternetAddressType.IPv4) {
-    return b[0] == 10 ||
-        (b[0] == 172 && b[1] >= 16 && b[1] <= 31) ||
-        (b[0] == 192 && b[1] == 168);
-  }
-  return (b[0] & 0xfe) == 0xfc;
 }
 
 /// A TCP connection to the ID server and to the relay, the two ports every

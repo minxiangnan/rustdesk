@@ -12,23 +12,49 @@ use hbb_common::{
 };
 use reqwest::{blocking::Client as SyncClient, Client as AsyncClient};
 
+struct PrivateDns;
+
+impl reqwest::dns::Resolve for PrivateDns {
+    fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
+        Box::pin(async move {
+            if name.as_str() != crate::common::PRIVATE_SERVER_HOST {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "Only the private server may be resolved",
+                ).into());
+            }
+            let addresses = hbb_common::tokio::net::lookup_host((name.as_str(), 0))
+                .await?
+                .collect::<Vec<_>>();
+            Ok(Box::new(addresses.into_iter()) as reqwest::dns::Addrs)
+        })
+    }
+}
+
 macro_rules! configure_http_client {
     ($builder:expr, $tls_type:expr, $danger_accept_invalid_cert:expr, $Client: ty) => {{
         // https://github.com/rustdesk/rustdesk/issues/11569
         // https://docs.rs/reqwest/latest/reqwest/struct.ClientBuilder.html#method.no_proxy
+        let private = crate::common::private_server_enabled();
         let mut builder = $builder.no_proxy();
+        let accept_invalid_cert = $danger_accept_invalid_cert && !private;
+        if private {
+            builder = builder
+                .dns_resolver(std::sync::Arc::new(PrivateDns))
+                .redirect(reqwest::redirect::Policy::none());
+        }
 
         match $tls_type {
             TlsType::Plain => {}
             TlsType::NativeTls => {
                 builder = builder.use_native_tls();
-                if $danger_accept_invalid_cert {
+                if accept_invalid_cert {
                     builder = builder.danger_accept_invalid_certs(true);
                 }
             }
             TlsType::Rustls => {
                 #[cfg(any(target_os = "android", target_os = "ios"))]
-                match hbb_common::verifier::client_config($danger_accept_invalid_cert) {
+                match hbb_common::verifier::client_config(accept_invalid_cert) {
                     Ok(client_config) => {
                         builder = builder.use_preconfigured_tls(client_config);
                     }
@@ -39,14 +65,14 @@ macro_rules! configure_http_client {
                 #[cfg(not(any(target_os = "android", target_os = "ios")))]
                 {
                     builder = builder.use_rustls_tls();
-                    if $danger_accept_invalid_cert {
+                    if accept_invalid_cert {
                         builder = builder.danger_accept_invalid_certs(true);
                     }
                 }
             }
         }
 
-        let client = if let Some(conf) = Config::get_socks() {
+        let client = if let Some(conf) = Config::get_socks().filter(|_| !private) {
             let proxy_result = Proxy::from_conf(&conf, None);
 
             match proxy_result {

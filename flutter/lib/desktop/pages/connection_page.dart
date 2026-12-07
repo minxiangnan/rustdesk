@@ -10,9 +10,10 @@ import 'package:flutter_hbb/consts.dart';
 import 'package:flutter_hbb/desktop/widgets/popup_menu.dart';
 import 'package:flutter_hbb/models/state_model.dart';
 import 'package:get/get.dart';
-import 'package:url_launcher/url_launcher_string.dart';
+
 import 'package:window_manager/window_manager.dart';
 import 'package:flutter_hbb/models/peer_model.dart';
+import 'package:flutter_hbb/utils/private_network.dart';
 
 import '../../common.dart';
 import '../../common/formatter/id_formatter.dart';
@@ -42,11 +43,7 @@ class _OnlineStatusWidgetState extends State<OnlineStatusWidget> {
 
   void onUsePublicServerGuide() {
     const url = "https://rustdesk.com/pricing";
-    canLaunchUrlString(url).then((can) {
-      if (can) {
-        launchUrlString(url);
-      }
-    });
+    launchUrlString(url);
   }
 
   @override

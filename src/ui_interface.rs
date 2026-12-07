@@ -395,6 +395,12 @@ pub fn get_options() -> String {
 
 #[inline]
 pub fn test_if_valid_server(host: String, test_with_proxy: bool) -> String {
+    if crate::common::private_server_enabled()
+        && host != crate::common::PRIVATE_SERVER_HOST
+        && crate::common::check_private_relay(&host).is_err()
+    {
+        return "Only the configured private server is allowed".into();
+    }
     hbb_common::socket_client::test_if_valid_server(&host, test_with_proxy)
 }
 
@@ -583,6 +589,9 @@ pub fn get_socks() -> Vec<String> {
 
 #[inline]
 pub fn set_socks(proxy: String, username: String, password: String) {
+    if crate::common::private_server_enabled() {
+        return;
+    }
     let socks = config::Socks5Server {
         proxy,
         username,
@@ -1379,7 +1388,9 @@ fn check_connect_status(reconnect: bool) -> mpsc::UnboundedSender<ipc::Data> {
 
 #[cfg(feature = "flutter")]
 pub fn account_auth(op: String, id: String, uuid: String, remember_me: bool) {
-    account::OidcSession::account_auth(get_api_server(), op, id, uuid, remember_me);
+    if !crate::common::private_server_enabled() {
+        account::OidcSession::account_auth(get_api_server(), op, id, uuid, remember_me);
+    }
 }
 
 #[cfg(feature = "flutter")]
