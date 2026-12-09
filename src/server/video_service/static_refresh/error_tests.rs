@@ -21,6 +21,7 @@ struct State {
     calls: usize,
     disabled: usize,
     inputs: Vec<Vec<u8>>,
+    latency_free: bool,
 }
 
 struct ScriptedEncoder(Rc<RefCell<State>>);
@@ -63,7 +64,7 @@ impl EncoderApi for ScriptedEncoder {
         false
     }
     fn latency_free(&self) -> bool {
-        true
+        self.0.borrow().latency_free
     }
     fn is_hardware(&self) -> bool {
         true
@@ -79,6 +80,7 @@ fn encoder(outcomes: &[Outcome]) -> (Encoder, Rc<RefCell<State>>) {
         calls: 0,
         disabled: 0,
         inputs: Vec::new(),
+        latency_free: true,
     }));
     (
         Encoder {
@@ -230,6 +232,7 @@ fn vpx_dropped_capture_repeats_the_latest_frame() {
         let mut normal_failures = 0;
         let mut first_frame = false;
         let mut encoder_warmed_up = false;
+        let mut encoder_last_output = Instant::now();
         let result = handle_one_frame(
             0,
             &sp,
@@ -240,6 +243,7 @@ fn vpx_dropped_capture_repeats_the_latest_frame() {
             &mut normal_failures,
             &mut first_frame,
             &mut encoder_warmed_up,
+            &mut encoder_last_output,
             1,
             1,
         )
@@ -289,6 +293,7 @@ fn captured_frame_errors_do_not_enable_repeat() {
         let mut normal_failures = 0;
         let mut first_frame = false;
         let mut encoder_warmed_up = false;
+        let mut encoder_last_output = Instant::now();
         let result = handle_one_frame(
             0,
             &sp,
@@ -299,6 +304,7 @@ fn captured_frame_errors_do_not_enable_repeat() {
             &mut normal_failures,
             &mut first_frame,
             &mut encoder_warmed_up,
+            &mut encoder_last_output,
             1,
             1,
         )
@@ -528,6 +534,7 @@ fn repeats_leave_normal_failure_tracking_and_switching_intact() {
     let mut normal_failures = 0;
     let mut first_frame = false;
     let mut encoder_warmed_up = false;
+    let mut encoder_last_output = Instant::now();
     handle_one_frame(
         0,
         &sp,
@@ -538,6 +545,7 @@ fn repeats_leave_normal_failure_tracking_and_switching_intact() {
         &mut normal_failures,
         &mut first_frame,
         &mut encoder_warmed_up,
+        &mut encoder_last_output,
         1,
         1,
     )
@@ -556,6 +564,7 @@ fn repeats_leave_normal_failure_tracking_and_switching_intact() {
             &mut normal_failures,
             &mut first_frame,
             &mut encoder_warmed_up,
+            &mut encoder_last_output,
             1,
             1,
         )
@@ -571,9 +580,67 @@ fn repeats_leave_normal_failure_tracking_and_switching_intact() {
         &mut normal_failures,
         &mut first_frame,
         &mut encoder_warmed_up,
+        &mut encoder_last_output,
         1,
         1,
     );
     assert_eq!(result.unwrap_err().to_string(), "SWITCH");
     assert_eq!(state.borrow().disabled, 1);
+}
+
+#[test]
+fn encoder_pipeline_fill_does_not_disable_the_encoder_on_macos() {
+    use super::super::{handle_one_frame, HW_ENCODER_SILENCE_LIMIT};
+    use Outcome::*;
+    let sp = GenericService::new("pipeline-fill-test".to_owned(), false);
+    let recorder = Arc::new(Mutex::new(None));
+    // VideoToolbox answers calls that outpace it with no packet at all.
+    let (mut encoder, state) = encoder(&[Error; 6]);
+    state.borrow_mut().latency_free = false;
+    let mut failures = 0;
+    let mut first_frame = false;
+    let mut warmed_up = true;
+    let mut last_output = Instant::now();
+
+    for _ in 0..3 {
+        let _ = handle_one_frame(
+            0,
+            &sp,
+            EncodeInput::YUV(&[1]),
+            0,
+            &mut encoder,
+            recorder.clone(),
+            &mut failures,
+            &mut first_frame,
+            &mut warmed_up,
+            &mut last_output,
+            1,
+            1,
+        );
+    }
+    // Only macOS waits for the pipeline; everywhere else the third failure switches.
+    let disabled_after_fill = usize::from(!cfg!(target_os = "macos"));
+    assert_eq!(state.borrow().disabled, disabled_after_fill);
+
+    // An encoder that has been silent for a whole second is failing for real.
+    state.borrow_mut().disabled = 0;
+    let mut failures = 0;
+    let mut last_output = Instant::now() - HW_ENCODER_SILENCE_LIMIT;
+    for _ in 0..3 {
+        let _ = handle_one_frame(
+            0,
+            &sp,
+            EncodeInput::YUV(&[1]),
+            0,
+            &mut encoder,
+            recorder.clone(),
+            &mut failures,
+            &mut first_frame,
+            &mut warmed_up,
+            &mut last_output,
+            1,
+            1,
+        );
+    }
+    assert_eq!(state.borrow().disabled, disabled_after_fill + 1);
 }

@@ -69,6 +69,20 @@ pub const OPTION_REFRESH: &'static str = "refresh";
 /// absorbs on its own; the absolute grid in `FramePacer` takes care of the rest.
 const SLEEP_SPIN_WINDOW: Duration = Duration::from_millis(2);
 
+/// How long VideoToolbox may go without a packet before a failed encode counts
+/// against it.
+///
+/// VideoToolbox queues frames and answers a call that outpaces it with no
+/// packet at all, which the hwcodec bridge reports as a failed encode. Right
+/// after an encoder is opened the first call blocks until the session is up
+/// and returns one packet; the calls that follow faster than the encoder
+/// drains return nothing, eight in a row when they come back to back.
+/// `max_fail_times` was written for encoders that fail for real, so a refresh
+/// that reopened the encoder disabled hardware encoding for the rest of the
+/// process and the stream fell back to software. A pipeline that is merely
+/// filling produces a packet again within milliseconds.
+const HW_ENCODER_SILENCE_LIMIT: Duration = Duration::from_secs(1);
+
 /// Holds the capture loop to a fixed frame grid.
 ///
 /// Sleeping for "what is left of this period" at the end of each iteration adds the
@@ -768,6 +782,8 @@ fn run(vs: VideoService) -> ResultType<()> {
             )?
         }
     };
+    // Moved forward on every packet, so `elapsed()` is how long the encoder has gone without one.
+    let mut encoder_last_output = Instant::now();
     #[cfg(feature = "vram")]
     c.set_output_texture(encoder.input_texture());
     #[cfg(target_os = "android")]
@@ -838,7 +854,8 @@ fn run(vs: VideoService) -> ResultType<()> {
         )?;
         // On macOS, a refresh here would destroy a hardware encoder that has been fed a frame but
         // not yet produced its first packet, restarting the warm-up forever. Defer until it has;
-        // one that never does is still switched away from by max_fail_times in handle_one_frame.
+        // one that never does is still switched away from once it has stayed silent past
+        // HW_ENCODER_SILENCE_LIMIT.
         if sp.is_option_true(OPTION_REFRESH)
             && refresh_allowed(first_frame, encoder_warmed_up, encoder.latency_free())
         {
@@ -957,6 +974,7 @@ fn run(vs: VideoService) -> ResultType<()> {
                         &mut encode_fail_counter,
                         &mut first_frame,
                         &mut encoder_warmed_up,
+                        &mut encoder_last_output,
                         capture_width,
                         capture_height,
                     )?;
@@ -1023,6 +1041,7 @@ fn run(vs: VideoService) -> ResultType<()> {
                             &mut encode_fail_counter,
                             &mut first_frame,
                             &mut encoder_warmed_up,
+                            &mut encoder_last_output,
                             capture_width,
                             capture_height,
                         )?
@@ -1366,6 +1385,7 @@ fn handle_one_frame(
     encode_fail_counter: &mut usize,
     first_frame: &mut bool,
     encoder_warmed_up: &mut bool,
+    encoder_last_output: &mut Instant,
     width: usize,
     height: usize,
 ) -> ResultType<static_refresh::FrameEncodeResult> {
@@ -1386,6 +1406,7 @@ fn handle_one_frame(
         Ok(mut vf) => {
             *encode_fail_counter = 0;
             *encoder_warmed_up = true;
+            *encoder_last_output = Instant::now();
             vf.display = display as _;
             let mut msg = Message::new();
             msg.set_video_frame(vf);
@@ -1395,6 +1416,10 @@ fn handle_one_frame(
                 .as_mut()
                 .map(|r| r.write_message(&msg, width, height));
             send_conn_ids = sp.send_video_frame(msg);
+        }
+        Err(e) if !encode_failure_counts(encoder.latency_free(), encoder_last_output.elapsed()) => {
+            vpx_no_output = e.is::<scrap::VpxNoOutput>();
+            log::trace!("encoder has no packet yet: {e:?}");
         }
         Err(e) => {
             vpx_no_output = e.is::<scrap::VpxNoOutput>();
@@ -1432,6 +1457,12 @@ fn handle_one_frame(
         send_conn_ids,
         vpx_no_output,
     })
+}
+
+// Only VideoToolbox has been seen to need this; other platforms count as before.
+#[inline]
+fn encode_failure_counts(latency_free: bool, silent_for: Duration) -> bool {
+    !cfg!(target_os = "macos") || latency_free || silent_for >= HW_ENCODER_SILENCE_LIMIT
 }
 
 #[inline]
@@ -1680,7 +1711,8 @@ fn handle_screenshot(screenshot: Screenshot, msg: String, w: usize, h: usize, da
 
 #[cfg(test)]
 mod tests {
-    use super::refresh_allowed;
+    use super::{encode_failure_counts, refresh_allowed, HW_ENCODER_SILENCE_LIMIT};
+    use std::time::Duration;
 
     #[test]
     fn refresh_waits_for_hw_encoder_warmup() {
@@ -1693,5 +1725,23 @@ mod tests {
         assert!(refresh_allowed(false, false, true));
         // Nothing fed yet: no warm-up to lose, and a refresh can restart a stalled capturer.
         assert!(refresh_allowed(true, false, false));
+    }
+
+    #[test]
+    fn videotoolbox_pipeline_fill_is_not_a_failure() {
+        // VideoToolbox answers calls that outpace it with no packet at all.
+        // Tolerated on macOS only; everywhere else every failure counts.
+        assert_eq!(
+            encode_failure_counts(false, Duration::from_millis(5)),
+            !cfg!(target_os = "macos")
+        );
+        assert_eq!(
+            encode_failure_counts(false, HW_ENCODER_SILENCE_LIMIT - Duration::from_millis(1)),
+            !cfg!(target_os = "macos")
+        );
+        // One that stays silent is still switched away from.
+        assert!(encode_failure_counts(false, HW_ENCODER_SILENCE_LIMIT));
+        // An encoder that should answer at once is held to the old rule whatever the pause.
+        assert!(encode_failure_counts(true, Duration::from_millis(5)));
     }
 }
