@@ -764,12 +764,18 @@ class _SettingsState extends State<SettingsPage> with WidgetsBindingObserver {
                 },
               ),
               SettingsTile.switchTile(
-                key: ValueKey(mainGetBoolOptionSync(kOptionEnableAccountTrust)),
+                key: ValueKey(privateNetworkEnabled ||
+                    mainGetBoolOptionSync(kOptionEnableAccountTrust)),
                 title: Text(translate(
                     'Let devices on this account connect without a password')),
-                initialValue:
+                enabled: !privateNetworkEnabled,
+                initialValue: privateNetworkEnabled ||
                     mainGetBoolOptionSync(kOptionEnableAccountTrust),
                 onToggle: (v) async {
+                  if (privateNetworkEnabled) {
+                    setState(() {});
+                    return;
+                  }
                   await mainSetBoolOption(kOptionEnableAccountTrust, v);
                   setState(() {});
                 },

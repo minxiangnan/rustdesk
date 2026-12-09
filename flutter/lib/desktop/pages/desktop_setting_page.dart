@@ -1433,7 +1433,8 @@ class _SafetyState extends State<_Safety> with AutomaticKeepAliveClientMixin {
               context,
               'Let devices on this account connect without a password',
               kOptionEnableAccountTrust,
-              enabled: !locked,
+              enabled: !locked && !privateNetworkEnabled,
+              fakeValue: privateNetworkEnabled ? true : null,
             ),
             ComboBox(
               enabled: !locked && !isApproveModeFixed,

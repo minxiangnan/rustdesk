@@ -235,8 +235,39 @@ pub fn signed_in() -> bool {
     !option(OPTION_TOKEN).is_empty()
 }
 
+fn trust_switch_allows(private_policy: bool, stored: &str) -> bool {
+    private_policy || hbb_common::config::option2bool(OPTION_ENABLE, stored)
+}
+
 fn trust_enabled() -> bool {
-    hbb_common::config::option2bool(OPTION_ENABLE, &option(OPTION_ENABLE))
+    trust_switch_allows(
+        crate::common::private_server_enabled(),
+        &option(OPTION_ENABLE),
+    )
+}
+
+/// Private clients have no password fallback, so a stored "N" must not keep
+/// same-account connections out. Correct it once and tell the API server.
+async fn align_private_trust() {
+    if !crate::common::private_server_enabled() {
+        return;
+    }
+    static ONCE: tokio::sync::OnceCell<()> = tokio::sync::OnceCell::const_new();
+    ONCE.get_or_init(align_private_trust_once).await;
+}
+
+async fn align_private_trust_once() {
+    if !hbb_common::config::option2bool(OPTION_ENABLE, &option(OPTION_ENABLE)) {
+        if crate::is_server() {
+            Config::set_option(OPTION_ENABLE.to_owned(), "Y".to_owned());
+        } else {
+            let _ = tokio::task::spawn_blocking(|| {
+                crate::ipc::set_option(OPTION_ENABLE, "Y");
+            })
+            .await;
+        }
+    }
+    push_enabled(true).await;
 }
 
 /// Opens the connection to the API server ahead of a login that will need it.
@@ -272,10 +303,14 @@ async fn request_token(peer_id: &str) -> String {
     if peer_id.is_empty() {
         return String::new();
     }
+    // Publish this device before asking. The API refuses the token when either
+    // device has account trust turned off, and login alone may already have
+    // published the off state.
+    align_private_trust().await;
     // The server also refuses a controller whose device flag is off. This
     // device must stop asking before that round trip: login resets the server
     // flag to on, and the push below can fail.
-    if !hbb_common::config::option2bool(OPTION_ENABLE, &option(OPTION_ENABLE)) {
+    if !trust_enabled() {
         return String::new();
     }
     let access = option(OPTION_TOKEN);
@@ -308,7 +343,8 @@ pub async fn presented_token_authorizes(token: &str, my_id: &str, peer_id: &str)
     if token.is_empty() || my_id.is_empty() || peer_id.is_empty() {
         return false;
     }
-    if !hbb_common::config::option2bool(OPTION_ENABLE, &option(OPTION_ENABLE)) {
+    align_private_trust().await;
+    if !trust_enabled() {
         return false;
     }
     let pubkey = option(OPTION_PUBKEY);
@@ -593,6 +629,14 @@ mod tests {
         with_name.extend_from_slice(br#","username":"alice"}"#);
         let (bad, _) = signed(&with_name, &secret, &public);
         assert!(verify_token(&bad, &pubkey, "200", "100", 1000).is_none());
+    }
+
+    #[test]
+    fn private_policy_keeps_account_trust_on_when_the_switch_is_off() {
+        assert!(trust_switch_allows(true, "N"));
+        assert!(trust_switch_allows(true, ""));
+        assert!(trust_switch_allows(false, ""));
+        assert!(!trust_switch_allows(false, "N"));
     }
 
     #[test]
