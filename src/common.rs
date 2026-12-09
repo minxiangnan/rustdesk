@@ -1385,6 +1385,14 @@ pub fn get_local_option(key: &str) -> String {
         || key == keys::OPTION_ENABLE_WEBRTC
     {
         if v.is_empty() {
+            // A private server is not the public rendezvous, but two of our own
+            // devices still need a direct hole punch. Leaving UDP off forces the
+            // session through the relay and the picture stays around 15 fps.
+            if private_server_enabled()
+                && (key == keys::OPTION_ENABLE_UDP_PUNCH || key == keys::OPTION_ENABLE_IPV6_PUNCH)
+            {
+                return "Y".to_owned();
+            }
             if !is_public(&Config::get_rendezvous_server()) {
                 return "N".to_owned();
             }
