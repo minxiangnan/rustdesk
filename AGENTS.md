@@ -86,6 +86,30 @@ workspace member. `base::config::keys` re-exports the handful of keys
 * Declare every `external fun` in `ffi.FFI` (`flutter/android/app/src/main/kotlin/ffi.kt`) and export it from Rust as `Java_ffi_FFI_*`. A class elsewhere that needs one calls it through `FFI`.
 * From Rust, reach app classes only through objects Kotlin passed in (`call_method` on a `GlobalRef`), never by a class name such as `find_class("com/carriez/...")`. Mark each Kotlin method Rust calls this way `@Keep`, or R8 renames it in release builds and the call fails with `NoSuchMethodError`.
 
+## macOS Signing
+
+The app is ad-hoc signed. TCC ties Screen Recording, Accessibility and Input Monitoring
+to the cdhash of `Contents/MacOS/RustDesk`, so every re-sign of the app drops those
+permissions and the owner has to grant them again by hand. Treat the signature of the
+installed app as final.
+
+* Never sign the bundle. That covers `codesign` on `RustDesk.app`, on
+  `Contents/MacOS/RustDesk`, on `Contents/MacOS/service`, on a bundled framework, and
+  signing with `--deep`. Re-signing to make `codesign --verify` pass counts too.
+* Install a local build by replacing only the artifact that changed, normally
+  `Contents/Frameworks/liblibrustdesk.dylib`. Sign that file on its own
+  (`codesign --force --sign - <file>` on a copy outside the bundle, then move it into
+  place). The hardened runtime needs that signature to load the file.
+* Record `codesign -d -r- /Applications/RustDesk.app` before and after the install. The
+  cdhash must be identical. If it differs, the permissions are gone: stop and tell the
+  owner instead of signing again.
+* `codesign --verify --deep --strict` on the bundle reports `nested code is modified or
+  invalid` after such an install, because the bundle's seal still describes the replaced
+  file. The app launching and loading the new library is the check.
+* Do not change what signs release builds (`flutter/macos/Runner/Release.entitlements`
+  with `disable-library-validation`, `--options runtime`, in
+  `.github/workflows/flutter-build.yml`) without the owner's explicit approval.
+
 ## Web (Flutter Web) Architecture
 
 Flutter Web in this repo is **not** "Dart compiled to JS via Flutter alone". The runtime is split:
