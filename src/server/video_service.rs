@@ -64,6 +64,63 @@ use std::{
 
 pub const OPTION_REFRESH: &'static str = "refresh";
 
+/// The stretch before a frame deadline that is spun through instead of slept.
+/// `thread::sleep` on macOS wakes 2 to 3 ms late, which is longer than this window
+/// absorbs on its own; the absolute grid in `FramePacer` takes care of the rest.
+const SLEEP_SPIN_WINDOW: Duration = Duration::from_millis(2);
+
+/// Holds the capture loop to a fixed frame grid.
+///
+/// Sleeping for "what is left of this period" at the end of each iteration adds the
+/// timer's wake-up latency to every frame. On macOS that latency is about 3 ms, so
+/// the 16.67 ms period of a 60 fps stream stretched to 19.6 ms and the loop topped
+/// out at 53. Anchoring every deadline to the previous one absorbs the latency. An
+/// iteration that overran its slot by a whole period or more restarts the grid at
+/// the current time instead of bursting out frames to catch up.
+struct FramePacer {
+    spf: Duration,
+    deadline: Instant,
+}
+
+impl FramePacer {
+    fn new(spf: Duration) -> Self {
+        Self {
+            spf,
+            deadline: Instant::now() + spf,
+        }
+    }
+
+    /// Waits until the next frame is due. A changed period restarts the grid.
+    fn wait(&mut self, spf: Duration) {
+        if spf != self.spf {
+            self.spf = spf;
+            self.deadline = Instant::now() + spf;
+        } else {
+            self.deadline += spf;
+            if Instant::now() > self.deadline + spf {
+                self.deadline = Instant::now();
+            }
+        }
+        sleep_until(self.deadline);
+    }
+}
+
+fn sleep_until(deadline: Instant) {
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return;
+        }
+        if remaining <= SLEEP_SPIN_WINDOW {
+            while Instant::now() < deadline {
+                std::hint::spin_loop();
+            }
+            return;
+        }
+        std::thread::sleep(remaining - SLEEP_SPIN_WINDOW);
+    }
+}
+
 mod static_refresh;
 
 #[cfg(windows)]
@@ -765,6 +822,7 @@ fn run(vs: VideoService) -> ResultType<()> {
         capture_height,
     );
     let (mut second_instant, mut send_counter) = (Instant::now(), 0);
+    let mut frame_pacer = FramePacer::new(spf);
 
     while sp.ok() {
         #[cfg(windows)]
@@ -1042,12 +1100,8 @@ fn run(vs: VideoService) -> ResultType<()> {
         }
         DISPLAY_CONN_IDS.lock().unwrap().remove(&display_idx);
 
-        let elapsed = now.elapsed();
         // may need to enable frame(timeout)
-        log::trace!("{:?} {:?}", time::Instant::now(), elapsed);
-        if elapsed < spf {
-            std::thread::sleep(spf - elapsed);
-        }
+        frame_pacer.wait(spf);
     }
 
     Ok(())
@@ -1536,6 +1590,13 @@ fn check_qos(
     }
     if second_instant.elapsed() > Duration::from_secs(1) {
         *second_instant = Instant::now();
+        log::debug!(
+            "video service {name}: encoded {} frame(s) in the last second, capture fps {}, target bitrate {} kbps, hardware encoder {}",
+            *send_counter,
+            video_qos.fps(),
+            video_qos.bitrate(),
+            encoder.is_hardware()
+        );
         video_qos.update_display_data(&name, *send_counter);
         *send_counter = 0;
     }

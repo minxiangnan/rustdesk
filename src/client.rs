@@ -3459,6 +3459,17 @@ impl LoginConfigHandler {
                 *self.custom_fps.lock().unwrap() = Some(custom_fps as _);
             }
         }
+        #[cfg(feature = "flutter")]
+        if crate::common::private_server_enabled() && msg.custom_fps == 0 {
+            let custom_fps = self
+                .options
+                .get("custom-fps")
+                .and_then(|value| value.parse::<i32>().ok())
+                .filter(|value| (5..=120).contains(value))
+                .unwrap_or(60);
+            msg.custom_fps = custom_fps;
+            *self.custom_fps.lock().unwrap() = Some(custom_fps as _);
+        }
         let view_only = self.get_toggle_option("view-only");
         if view_only {
             msg.disable_keyboard = BoolOption::Yes.into();

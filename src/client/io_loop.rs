@@ -406,6 +406,16 @@ impl<T: InvokeUiSession> Remote<T> {
                                 // Correcting the inaccuracy of status_timer
                                 (k.clone(), (*v.frame_count.read().unwrap() as i32) * 1000 / elapsed as i32)
                             }).collect::<HashMap<usize, i32>>();
+                            log::debug!(
+                                "video status: decoded fps={:?}, decode capacity={:?}, queued={:?}, {speed}, direct={direct}",
+                                fps,
+                                self.video_threads.iter().map(|(k, v)| {
+                                    (k.clone(), *v.decode_fps.read().unwrap())
+                                }).collect::<HashMap<usize, Option<usize>>>(),
+                                self.video_threads.iter().map(|(k, v)| {
+                                    (k.clone(), v.video_queue.read().unwrap().len())
+                                }).collect::<HashMap<usize, usize>>(),
+                            );
                             self.video_threads.iter().for_each(|(_, v)| {
                                 *v.frame_count.write().unwrap() = 0;
                             });
@@ -1567,9 +1577,14 @@ impl<T: InvokeUiSession> Remote<T> {
         // with a custom image quality). That choice is the ceiling. The
         // estimate below is what this side can decode, and it goes out on its
         // own field, so it never overwrites the choice.
-        let mut custom_fps = custom_fps.unwrap_or(30);
+        let fallback_fps = if crate::common::private_server_enabled() {
+            60
+        } else {
+            30
+        };
+        let mut custom_fps = custom_fps.unwrap_or(fallback_fps);
         if custom_fps < 5 || custom_fps > 120 {
-            custom_fps = 30;
+            custom_fps = fallback_fps;
         }
         let inactive_threshold = 15;
         let max_queue_len = self
@@ -1633,6 +1648,9 @@ impl<T: InvokeUiSession> Remote<T> {
             }
             if auto_fps < 1 {
                 auto_fps = 1;
+            }
+            if crate::common::private_server_enabled() && auto_fps < 60 {
+                auto_fps = 60;
             }
             if Some(auto_fps) != last_auto_fps {
                 // Sent as `auto_adjust_fps`, the decode backpressure the controlled side

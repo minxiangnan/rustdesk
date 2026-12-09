@@ -53,6 +53,73 @@ pub const MIN_FPS: u32 = 1;
 pub const MAX_FPS: u32 = 120;
 pub const INIT_FPS: u32 = 15;
 const MIN_AUTO_FPS: u32 = 5;
+const PRIVATE_FPS: u32 = 60;
+
+fn private_session() -> bool {
+    crate::common::private_server_enabled()
+}
+
+fn default_fps(private_session: bool) -> u32 {
+    if private_session {
+        PRIVATE_FPS
+    } else {
+        FPS
+    }
+}
+
+/// The rate a new private session starts at, and the ceiling an old viewer
+/// must not pull down just because its default auto-adjust value is 30.
+fn stream_fps_before_reply(private_session: bool, cap: u32) -> u32 {
+    if private_session {
+        cap
+    } else {
+        INIT_FPS
+    }
+}
+
+fn fps_cap_for(
+    private_session: bool,
+    custom_fps: Option<u32>,
+    auto_adjust_fps: Option<u32>,
+) -> u32 {
+    if private_session {
+        // A saved 30 is the old client default, not a request to leave 60.
+        // Decode backpressure is not allowed to pull a private session down:
+        // the picture has to stay at 60, and a slow link lowers bitrate instead.
+        let chosen = custom_fps
+            .filter(|value| *value > 0 && *value != FPS)
+            .unwrap_or(PRIVATE_FPS);
+        return chosen.max(PRIVATE_FPS).clamp(MIN_FPS, MAX_FPS);
+    }
+    let mut fps = custom_fps.filter(|value| *value > 0).unwrap_or(FPS);
+    if let Some(auto_adjust_fps) = auto_adjust_fps {
+        if auto_adjust_fps < fps {
+            fps = auto_adjust_fps;
+        }
+    }
+    fps.clamp(MIN_FPS, MAX_FPS)
+}
+
+fn quality_fps_band(private_session: bool, target_ratio: f32) -> (u32, u32) {
+    if private_session {
+        return (30, PRIVATE_FPS);
+    }
+    if target_ratio >= BR_BEST {
+        (8, 16)
+    } else if target_ratio >= BR_BALANCED {
+        (10, 20)
+    } else {
+        (12, 24)
+    }
+}
+
+fn starting_fps(private_session: bool, user_cap: u32) -> u32 {
+    if private_session {
+        user_cap
+    } else {
+        INIT_FPS.min(user_cap)
+    }
+}
 
 // Bitrate ratio constants for different quality levels
 const BR_MAX: f32 = 40.0; // 2000 * 2 / 100
@@ -271,13 +338,7 @@ struct UserData {
 impl UserData {
     // The frame rate this viewer asked for, from its custom or auto-adjust limit.
     fn fps_cap(&self) -> u32 {
-        let mut fps = self.custom_fps.unwrap_or(FPS);
-        if let Some(auto_adjust_fps) = self.auto_adjust_fps {
-            if fps == 0 || auto_adjust_fps < fps {
-                fps = auto_adjust_fps;
-            }
-        }
-        fps.clamp(MIN_FPS, MAX_FPS)
+        fps_cap_for(private_session(), self.custom_fps, self.auto_adjust_fps)
     }
 }
 
@@ -400,6 +461,9 @@ impl VideoQoS {
         };
         self.users.insert(id, user);
         self.abr_config = Config::get_option("enable-abr") != "N";
+        if private_session() {
+            self.fps = PRIVATE_FPS;
+        }
     }
 
     // Clean up user session
@@ -439,9 +503,9 @@ impl VideoQoS {
     pub fn user_fps_limit(&self) -> u32 {
         self.users
             .values()
-            .map(|u| u.custom_fps.unwrap_or(FPS))
+            .map(|u| u.custom_fps.unwrap_or(default_fps(private_session())))
             .min()
-            .unwrap_or(FPS)
+            .unwrap_or(default_fps(private_session()))
             .clamp(MIN_FPS, MAX_FPS)
     }
 
@@ -480,13 +544,7 @@ impl VideoQoS {
         let bitrate_first = self.can_reduce_bitrate();
 
         // For bad network, small fps means quick reaction and high quality
-        let (min_fps, normal_fps) = if target_ratio >= BR_BEST {
-            (8, 16)
-        } else if target_ratio >= BR_BALANCED {
-            (10, 20)
-        } else {
-            (12, 24)
-        };
+        let (min_fps, normal_fps) = quality_fps_band(private_session(), target_ratio);
 
         // Calculate minimum acceptable delay-fps product
         let dividend_ms = DELAY_THRESHOLD_150MS * min_fps;
@@ -509,7 +567,10 @@ impl VideoQoS {
             // by its own limit.  The stream follows the slowest viewer in adjust_fps;
             // neither that minimum nor another viewer's limit feeds back into it.
             let user_cap = user.fps_cap();
-            let current_fps = user.delay.fps.unwrap_or(INIT_FPS.min(user_cap));
+            let current_fps = user
+                .delay
+                .fps
+                .unwrap_or(starting_fps(private_session(), user_cap));
             let mut fps = current_fps;
 
             // Adaptive FPS adjustment based on network delay:
@@ -580,6 +641,11 @@ impl VideoQoS {
                 && user.delay.needs_bitrate_reduction()
                 && user.delay.replies_after_bitrate_reduction.is_none();
             fps = fps.clamp(MIN_FPS, user_cap);
+            if private_session() {
+                // Congestion still reduces bitrate above. It must not put a
+                // private session back at the old 15 fps floor.
+                fps = user_cap;
+            }
             // first network delay message
             adjust_ratio = user.delay.fps.is_none();
             user.delay.fps = Some(fps);
@@ -634,9 +700,12 @@ impl VideoQoS {
         let user_cap = user.fps_cap();
         // The floor is a floor, not a lift: a target already below it stays.
         let current = user.delay.fps.unwrap_or(reference);
-        let fps = (reference / divisor)
+        let mut fps = (reference / divisor)
             .clamp(MIN_AUTO_FPS.min(user_cap), user_cap)
             .min(current);
+        if private_session() {
+            fps = user_cap;
+        }
         user.delay.fps = Some(fps);
         log::trace!(
             "qos_trace t={} id={id} timeout={elapsed} fps={fps}",
@@ -834,16 +903,23 @@ impl VideoQoS {
         let mut fps = self
             .users
             .iter()
-            .map(|u| u.1.delay.fps.unwrap_or(INIT_FPS))
+            .map(|u| {
+                u.1.delay
+                    .fps
+                    .unwrap_or(stream_fps_before_reply(private_session(), u.1.fps_cap()))
+            })
             .min()
-            .unwrap_or(INIT_FPS);
+            .unwrap_or(stream_fps_before_reply(private_session(), highest_fps));
 
         // Every viewer inside its first second keeps the stream at INIT_FPS to
         // ensure stability; each viewer carries its own start-up clock.
-        if self.users.values().any(|u| {
-            u.joined_at
-                .is_some_and(|joined| self.since(joined).as_secs() < 1)
-        }) {
+        // A private session starts at its 60 fps cap instead of that 15 fps floor.
+        if !private_session()
+            && self.users.values().any(|u| {
+                u.joined_at
+                    .is_some_and(|joined| self.since(joined).as_secs() < 1)
+            })
+        {
             fps = fps.min(INIT_FPS);
         }
 
@@ -926,6 +1002,21 @@ mod tests {
             delay.add_delay(sample);
         }
         assert_eq!(delay.delay_history.len(), HISTORY_DELAY_LEN);
+    }
+
+    #[test]
+    fn private_session_keeps_sixty_when_the_viewer_only_reports_the_old_default() {
+        assert_eq!(fps_cap_for(true, None, None), 60);
+        assert_eq!(fps_cap_for(true, None, Some(30)), 60);
+        assert_eq!(fps_cap_for(true, None, Some(15)), 60);
+        assert_eq!(fps_cap_for(true, Some(30), Some(30)), 60);
+        assert_eq!(fps_cap_for(true, Some(120), Some(15)), 120);
+        assert_eq!(fps_cap_for(false, None, Some(30)), 30);
+        assert_eq!(stream_fps_before_reply(true, 60), 60);
+        assert_eq!(stream_fps_before_reply(false, 60), INIT_FPS);
+        assert_eq!(quality_fps_band(true, BR_BEST), (30, 60));
+        assert_eq!(starting_fps(true, 60), 60);
+        assert_eq!(starting_fps(false, 60), INIT_FPS);
     }
 
     #[test]
