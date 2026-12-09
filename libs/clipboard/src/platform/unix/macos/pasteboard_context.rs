@@ -2,6 +2,7 @@ use super::{
     item_data_provider::create_pasteboard_file_url_provider,
     paste_observer::PasteObserver,
     paste_task::{FileContentsResponse, PasteTask},
+    pasteboard_guard::{catch_appkit_exceptions, lock_pasteboard},
 };
 use crate::{
     platform::unix::{
@@ -401,7 +402,8 @@ impl PasteboardContext {
             },
             tx,
         );
-        unsafe {
+        let _pasteboard = lock_pasteboard();
+        let written = catch_appkit_exceptions(|| unsafe {
             let types = NSArray::from_vec(vec![NSString::from_str(
                 &NSPasteboardTypeFileURL.to_string(),
             )]);
@@ -412,14 +414,13 @@ impl PasteboardContext {
                 &NSString::from_str(RUSTDESK_FILE_URL_OWNER_TYPE),
             );
             self.pasteboard.clearContents();
-            if !self
-                .pasteboard
+            self.pasteboard
                 .writeObjects(&Id::cast(NSArray::from_vec(vec![item])))
-            {
-                return Err(CliprdrError::CommonError {
-                    description: "failed to write objects".to_string(),
-                });
-            }
+        })?;
+        if !written {
+            return Err(CliprdrError::CommonError {
+                description: "failed to write objects".to_string(),
+            });
         }
         Ok(())
     }
@@ -593,7 +594,8 @@ fn publish_downloaded_files(dir: &Path, files: &[FileDescription]) {
 /// type marks them as ours, so they are not sent back to the peer as a copy
 /// made on this side, see `has_rustdesk_downloaded_files`.
 fn write_file_urls(paths: &[PathBuf]) -> Result<(), CliprdrError> {
-    unsafe {
+    let _pasteboard = lock_pasteboard();
+    let written = catch_appkit_exceptions(|| unsafe {
         let pasteboard: Option<Id<NSPasteboard>> =
             msg_send_id![NSPasteboard::class(), generalPasteboard];
         let Some(pasteboard) = pasteboard else {
@@ -622,11 +624,12 @@ fn write_file_urls(paths: &[PathBuf]) -> Result<(), CliprdrError> {
             });
         }
         pasteboard.clearContents();
-        if !pasteboard.writeObjects(&Id::cast(NSArray::from_vec(items))) {
-            return Err(CliprdrError::CommonError {
-                description: "failed to write objects".to_string(),
-            });
-        }
+        Ok(pasteboard.writeObjects(&Id::cast(NSArray::from_vec(items))))
+    })??;
+    if !written {
+        return Err(CliprdrError::CommonError {
+            description: "failed to write objects".to_string(),
+        });
     }
     Ok(())
 }
@@ -729,13 +732,19 @@ pub fn create_pasteboard_context() -> ResultType<Box<PasteboardContext>> {
 }
 
 pub fn has_rustdesk_file_url_owner() -> bool {
-    pasteboard_has_type(RUSTDESK_FILE_URL_OWNER_TYPE)
+    pasteboard_has_type(RUSTDESK_FILE_URL_OWNER_TYPE).unwrap_or(false)
 }
 
 /// Whether the pasteboard holds files this process downloaded from the peer.
 /// They came from the peer, so they are not offered back to it.
 pub fn has_rustdesk_downloaded_files() -> bool {
-    pasteboard_has_type(RUSTDESK_DOWNLOADED_FILE_OWNER_TYPE)
+    pasteboard_has_type(RUSTDESK_DOWNLOADED_FILE_OWNER_TYPE).unwrap_or(false)
+}
+
+/// A failed marker check also withholds clipboard data until the next poll.
+pub fn can_offer_pasteboard_files() -> bool {
+    pasteboard_has_type(RUSTDESK_FILE_URL_OWNER_TYPE) == Some(false)
+        && pasteboard_has_type(RUSTDESK_DOWNLOADED_FILE_OWNER_TYPE) == Some(false)
 }
 
 /// Whether a file URL points into the directory copied files are downloaded to.
@@ -748,20 +757,18 @@ pub fn is_downloaded_file_url(url: &str) -> bool {
         .unwrap_or(false)
 }
 
-fn pasteboard_has_type(wanted: &str) -> bool {
-    autoreleasepool(|_| unsafe {
-        let Some(pasteboard): Option<Id<NSPasteboard>> =
-            msg_send_id![NSPasteboard::class(), generalPasteboard]
-        else {
-            return false;
-        };
-        let Some(items) = pasteboard.pasteboardItems() else {
-            return false;
-        };
-        items.iter().any(|item| {
-            item.types().iter().any(|ty| ty.to_string() == wanted)
-        })
-    })
+fn pasteboard_has_type(wanted: &str) -> Option<bool> {
+    extern "C" {
+        fn rustdesk_pasteboard_has_type(
+            wanted: *const std::ffi::c_char,
+            present: *mut bool,
+        ) -> bool;
+    }
+    let wanted = std::ffi::CString::new(wanted).ok()?;
+    let mut present = false;
+    let _pasteboard = lock_pasteboard();
+    // Both arguments are valid for the duration of this synchronous call.
+    unsafe { rustdesk_pasteboard_has_type(wanted.as_ptr(), &mut present) }.then_some(present)
 }
 
 #[cfg(test)]
@@ -963,9 +970,14 @@ mod tests {
         );
         assert_eq!(PasteboardContext::temp_files_count(), before_count);
 
-        let url = unsafe { pasteboard.stringForType(NSPasteboardTypeFileURL) }
-            .expect("external read should resolve lazy file URL")
-            .to_string();
+        // AppKit fulfils the promise on the thread that reads, so the provider
+        // has to take the lock again on a thread that already holds it.
+        let url = {
+            let _pasteboard = lock_pasteboard();
+            unsafe { pasteboard.stringForType(NSPasteboardTypeFileURL) }
+        }
+        .expect("external read should resolve lazy file URL")
+        .to_string();
         let task_info = rx
             .try_recv()
             .expect("external read should notify provider channel")

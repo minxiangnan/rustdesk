@@ -32,4 +32,15 @@ fn build_c_impl() {
 fn main() {
     #[cfg(target_os = "windows")]
     build_c_impl();
+
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("macos")
+        && std::env::var_os("CARGO_FEATURE_UNIX_FILE_COPY_PASTE").is_some()
+    {
+        let source = "src/platform/unix/macos/pasteboard_guard.m";
+        cc::Build::new()
+            .file(source)
+            .flag("-fobjc-exceptions")
+            .compile("pasteboard_guard");
+        println!("cargo:rerun-if-changed={source}");
+    }
 }

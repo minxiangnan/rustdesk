@@ -1,4 +1,5 @@
 use super::pasteboard_context::{PasteObserverInfo, TEMP_FILE_PREFIX};
+use super::pasteboard_guard::{catch_appkit_exceptions, lock_pasteboard};
 use objc2::{
     declare_class, msg_send_id, mutability,
     rc::Id,
@@ -46,7 +47,27 @@ declare_class!(
                 match std::fs::File::create(&path) {
                     Ok(_) => {
                         let url = format!("file:///{}", &path);
-                            item.setString_forType(&NSString::from_str(&url), &NSPasteboardTypeFileURL);
+                        // AppKit calls here on a thread of its own, while one of
+                        // ours may be reading or writing the pasteboard.
+                        let _pasteboard = lock_pasteboard();
+                        let written = catch_appkit_exceptions(|| {
+                            item.setString_forType(&NSString::from_str(&url), &NSPasteboardTypeFileURL)
+                        });
+                        let error = match written {
+                            Ok(true) => None,
+                            Ok(false) => {
+                                Some("the pasteboard item did not take the file URL".to_owned())
+                            }
+                            Err(e) => Some(e.to_string()),
+                        };
+                        if let Some(error) = error {
+                            std::fs::remove_file(&path).ok();
+                            self.ivars()
+                                .tx
+                                .send(Err(std::io::Error::new(std::io::ErrorKind::Other, error)))
+                                .ok();
+                            return;
+                        }
                         let mut task_info = self.ivars().task_info.clone();
                         task_info.source_path = path;
                         self.ivars().tx.send(Ok(task_info)).ok();

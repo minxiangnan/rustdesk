@@ -46,6 +46,45 @@ const CLIPBOARD_GET_MAX_RETRY: usize = 3;
 #[cfg(not(target_os = "android"))]
 const CLIPBOARD_GET_RETRY_INTERVAL_DUR: Duration = Duration::from_millis(33);
 
+/// The locks a clipboard access runs under, taken in the order they are always
+/// taken in.
+///
+/// On macOS the sessions, the file clipboard and AppKit's data provider
+/// callback share one lock for the pasteboard. The arboard lock is what the
+/// other platforms have, and it stays second on macOS.
+#[cfg(all(feature = "unix-file-copy-paste", target_os = "macos"))]
+fn lock_clipboard() -> (
+    clipboard::platform::unix::macos::PasteboardGuard,
+    std::sync::MutexGuard<'static, ()>,
+) {
+    let pasteboard = clipboard::platform::unix::macos::lock_pasteboard();
+    let arboard = ARBOARD_MTX.lock().unwrap();
+    (pasteboard, arboard)
+}
+
+#[cfg(not(all(feature = "unix-file-copy-paste", target_os = "macos")))]
+fn lock_clipboard() -> std::sync::MutexGuard<'static, ()> {
+    ARBOARD_MTX.lock().unwrap()
+}
+
+/// Runs a call into AppKit and reports the `NSException` it may raise as an
+/// error. Nothing in a `panic = "abort"` build stops such an exception on its
+/// way out, and the process dies. The other platforms have nothing to raise.
+#[cfg(all(feature = "unix-file-copy-paste", target_os = "macos"))]
+fn call_appkit<T>(body: impl FnOnce() -> Result<T, arboard::Error>) -> Result<T, arboard::Error> {
+    match clipboard::platform::unix::macos::catch_appkit_exceptions(body) {
+        Ok(result) => result,
+        Err(error) => Err(arboard::Error::Unknown {
+            description: error.to_string(),
+        }),
+    }
+}
+
+#[cfg(not(all(feature = "unix-file-copy-paste", target_os = "macos")))]
+fn call_appkit<T>(body: impl FnOnce() -> Result<T, arboard::Error>) -> Result<T, arboard::Error> {
+    body()
+}
+
 #[cfg(not(target_os = "android"))]
 fn valid_rgba_dimensions(width: i32, height: i32, data_len: usize) -> Option<(usize, usize)> {
     let width = usize::try_from(width).ok()?;
@@ -375,7 +414,7 @@ impl ClipboardContext {
         // https://github.com/rustdesk/rustdesk/issues/9263
         // https://github.com/rustdesk/rustdesk/issues/9222#issuecomment-2329233175
         for i in 0..CLIPBOARD_GET_MAX_RETRY {
-            match self.inner.get_formats(formats) {
+            match call_appkit(|| self.inner.get_formats(formats)) {
                 Ok(data) => {
                     return Ok(data
                         .into_iter()
@@ -416,18 +455,19 @@ impl ClipboardContext {
         side: ClipboardSide,
         force: bool,
     ) -> ResultType<Vec<ClipboardData>> {
+        // The marker check and the read below have to see one pasteboard state.
+        let _guard = lock_clipboard();
         #[cfg(all(feature = "unix-file-copy-paste", target_os = "macos"))]
         {
             // Neither the lazy placeholder nor files downloaded from the peer are a
             // copy made on this side, so neither is offered to the peer.
-            if formats.iter().any(|f| matches!(f, ClipboardFormat::FileUrl))
-                && (clipboard::platform::unix::macos::has_rustdesk_file_url_owner()
-                    || clipboard::platform::unix::macos::has_rustdesk_downloaded_files())
-            {
+            let asks_for_files = formats
+                .iter()
+                .any(|f| matches!(f, ClipboardFormat::FileUrl));
+            if asks_for_files && !clipboard::platform::unix::macos::can_offer_pasteboard_files() {
                 return Ok(vec![]);
             }
         }
-        let _lock = ARBOARD_MTX.lock().unwrap();
         let data = self.get_formats(formats)?;
         if data.is_empty() {
             return Ok(data);
@@ -473,8 +513,8 @@ impl ClipboardContext {
     }
 
     fn set(&mut self, data: &[ClipboardData]) -> ResultType<()> {
-        let _lock = ARBOARD_MTX.lock().unwrap();
-        self.inner.set_formats(data)?;
+        let _guard = lock_clipboard();
+        call_appkit(|| self.inner.set_formats(data))?;
         Ok(())
     }
 
@@ -530,17 +570,19 @@ impl ClipboardContext {
 
     #[cfg(feature = "unix-file-copy-paste")]
     fn try_empty_clipboard_files(&mut self, side: ClipboardSide) {
-        let _lock = ARBOARD_MTX.lock().unwrap();
+        let _guard = lock_clipboard();
         #[cfg(all(feature = "unix-file-copy-paste", target_os = "macos"))]
         {
             if clipboard::platform::unix::macos::has_rustdesk_file_url_owner() {
-                if let Err(e) = self.inner.set_formats(&[
-                    ClipboardData::Text("".to_string()),
-                    ClipboardData::Special((
-                        RUSTDESK_CLIPBOARD_OWNER_FORMAT.to_owned(),
-                        side.get_owner_data(),
-                    )),
-                ]) {
+                if let Err(e) = call_appkit(|| {
+                    self.inner.set_formats(&[
+                        ClipboardData::Text("".to_string()),
+                        ClipboardData::Special((
+                            RUSTDESK_CLIPBOARD_OWNER_FORMAT.to_owned(),
+                            side.get_owner_data(),
+                        )),
+                    ])
+                }) {
                     log::error!("Failed to empty clipboard files: {}", e);
                 }
                 return;
@@ -566,15 +608,16 @@ impl ClipboardContext {
                     ""
                 }
                 .to_string();
-                self.inner
-                    .set_formats(&[
+                call_appkit(|| {
+                    self.inner.set_formats(&[
                         ClipboardData::Text(clear_holder_text),
                         ClipboardData::Special((
                             RUSTDESK_CLIPBOARD_OWNER_FORMAT.to_owned(),
                             side.get_owner_data(),
                         )),
                     ])
-                    .ok();
+                })
+                .ok();
             }
         }
     }
