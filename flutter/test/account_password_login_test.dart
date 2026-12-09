@@ -5,6 +5,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_hbb/common.dart';
 import 'package:flutter_hbb/common/widgets/login.dart';
+import 'package:flutter_hbb/common/widgets/private_session.dart';
 import 'package:flutter_hbb/consts.dart';
 import 'package:flutter_hbb/desktop/pages/connection_page.dart';
 import 'package:flutter_hbb/desktop/pages/desktop_home_page.dart';
@@ -205,6 +206,9 @@ class _Binding extends Fake implements RustdeskImpl {
 
   @override
   Future<String> mainAccountAuthResult({dynamic hint}) async => '';
+
+  @override
+  String mainGetAppNameSync({dynamic hint}) => 'RustDesk';
 }
 
 void main() {
@@ -466,5 +470,65 @@ void main() {
     expect(find.byType(LinearProgressIndicator), findsNothing);
     expect(unavailable, findsOneWidget);
     expect(find.text('Retry'), findsNothing);
+  });
+
+  testWidgets('a saved session opens on the start screen, not the form',
+      (tester) async {
+    binding.privateClient = true;
+    binding.localOptions['access_token'] = 'test-token';
+    final user = gFFI.userModel;
+    user.userName.value = _Binding.account;
+    user.sessionVerified.value = false;
+    addTearDown(() async {
+      binding.localOptions.remove('access_token');
+      binding.privateClient = false;
+      await user.reset(resetOther: true);
+    });
+    await tester.pumpWidget(const MaterialApp(
+      home: PrivateSessionGate(home: Text('devices home')),
+    ));
+    await tester.pump();
+
+    expect(find.byType(PrivateStartScreen), findsOneWidget);
+    expect(find.text(_Binding.account), findsOneWidget);
+    expect(find.text('private-restoring-session'), findsOneWidget);
+    expect(find.byType(PrivateSignInPage), findsNothing);
+
+    // The server confirms the session. The screen does not give way in the
+    // same frame: it holds for its least time, so that it does not flash.
+    user.sessionVerified.value = true;
+    await tester.pump();
+    expect(find.byType(PrivateStartScreen), findsOneWidget);
+
+    await tester.pump(const Duration(milliseconds: 1000));
+    await tester.pumpAndSettle();
+    expect(find.text('devices home'), findsOneWidget);
+    expect(find.byType(PrivateStartScreen), findsNothing);
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('the form opens at once without a saved session', (tester) async {
+    binding.privateClient = true;
+    final user = gFFI.userModel;
+    user.sessionVerified.value = false;
+    addTearDown(() async {
+      binding.privateClient = false;
+      await user.reset(resetOther: true);
+    });
+    await tester.pumpWidget(const MaterialApp(
+      home: PrivateSessionGate(home: Text('devices home')),
+    ));
+    await tester.pump();
+
+    expect(find.byType(PrivateSignInPage), findsOneWidget);
+    expect(find.byType(PrivateStartScreen), findsNothing);
+
+    // A sign-in that the server accepted opens the devices.
+    user.sessionVerified.value = true;
+    await tester.pump(const Duration(milliseconds: 1000));
+    await tester.pumpAndSettle();
+    expect(find.text('devices home'), findsOneWidget);
+    expect(find.byType(PrivateSignInPage), findsNothing);
+    expect(tester.takeException(), isNull);
   });
 }

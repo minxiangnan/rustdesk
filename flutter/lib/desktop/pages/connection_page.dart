@@ -6,6 +6,7 @@ import 'dart:math';
 
 import 'package:flutter/material.dart';
 import 'package:flutter_hbb/common/widgets/connection_page_title.dart';
+import 'package:flutter_hbb/common/widgets/private_button.dart';
 import 'package:flutter_hbb/consts.dart';
 import 'package:flutter_hbb/common/widgets/peer_card.dart';
 import 'package:flutter_hbb/models/peer_tab_model.dart';
@@ -24,24 +25,29 @@ import '../../common/widgets/autocomplete.dart';
 import '../../models/platform_model.dart';
 import '../../desktop/widgets/material_mod_popup_menu.dart' as mod_menu;
 
-const _onlineBlue = Color(0xFF145BCA);
+Color _presenceBlue(BuildContext context) => privateAccent(context);
 
-Color _presenceBlue(BuildContext context) =>
-    Theme.of(context).brightness == Brightness.dark
-        ? const Color(0xFF91BFFF)
-        : _onlineBlue;
+/// How a device card comes in after the start screen, and how far the ones
+/// after it wait.
+const _kCardEntrance = Duration(milliseconds: 360);
+const _kCardStep = Duration(milliseconds: 40);
+const _kCardStaggerLimit = 6;
 
 class _PrivateDeviceRow extends StatelessWidget {
   const _PrivateDeviceRow({
     required this.peer,
     required this.isLocal,
     required this.online,
+    required this.index,
     this.onConnect,
   });
 
   final Peer peer;
   final bool isLocal;
   final bool? online;
+
+  /// The place in the list, which sets when the card comes in.
+  final int index;
   final VoidCallback? onConnect;
 
   @override
@@ -131,29 +137,100 @@ class _PrivateDeviceRow extends StatelessWidget {
             ),
           ),
           if (onConnect != null) ...[
-            const SizedBox(width: 8),
-            OutlinedButton(
-              onPressed: onConnect,
-              child: Text(translate('Connect')),
+            const SizedBox(width: 12),
+            PrivateActionButton(
+              key: ValueKey('private-connect-${peer.id}'),
+              filled: true,
+              label: translate('Connect'),
+              trailing: Icons.arrow_forward_rounded,
+              // An offline device cannot be reached until it is back.
+              onPressed: online == false ? null : onConnect,
             ),
           ],
         ],
       ),
     );
-    return Material(
-      color: colors.surface,
-      shape: RoundedRectangleBorder(
-        side: BorderSide(color: theme.dividerColor),
-        borderRadius: BorderRadius.circular(12),
+    return _DeviceCard(
+      color: statusColor,
+      tappable: online == true,
+      onTap: onConnect,
+      index: index,
+      child: content,
+    );
+  }
+}
+
+/// A device. The border warms to the status colour under the pointer, which
+/// tells that the row connects as well as its button. It rises in with the
+/// others, one step at a time.
+class _DeviceCard extends StatefulWidget {
+  const _DeviceCard({
+    required this.color,
+    required this.tappable,
+    required this.onTap,
+    required this.index,
+    required this.child,
+  });
+
+  final Color color;
+  final bool tappable;
+  final VoidCallback? onTap;
+  final int index;
+  final Widget child;
+
+  @override
+  State<_DeviceCard> createState() => _DeviceCardState();
+}
+
+class _DeviceCardState extends State<_DeviceCard> {
+  bool _hovered = false;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final colors = theme.colorScheme;
+    final delay = _kCardStep * min(widget.index, _kCardStaggerLimit);
+    final total = _kCardEntrance + delay;
+    return TweenAnimationBuilder<double>(
+      tween: Tween(begin: 0.0, end: 1.0),
+      duration: total,
+      curve: Interval(
+        delay.inMicroseconds / total.inMicroseconds,
+        1,
+        curve: Curves.easeOutCubic,
       ),
-      clipBehavior: Clip.antiAlias,
-      child: InkWell(
-        onTap: online == true ? onConnect : null,
-        hoverColor: statusColor.withOpacity(0.07),
-        // The Connect button is the keyboard and accessibility entry point.
-        canRequestFocus: false,
-        excludeFromSemantics: true,
-        child: content,
+      builder: (context, t, child) => Opacity(
+        opacity: t,
+        child: Transform.translate(
+          offset: Offset(0, 8 * (1 - t)),
+          child: child,
+        ),
+      ),
+      child: MouseRegion(
+        // A row that cannot connect does not react: there is nothing to reach.
+        onEnter: (_) => setState(() => _hovered = widget.tappable),
+        onExit: (_) => setState(() => _hovered = false),
+        child: AnimatedContainer(
+          duration: const Duration(milliseconds: 160),
+          curve: Curves.easeOutCubic,
+          clipBehavior: Clip.antiAlias,
+          decoration: BoxDecoration(
+            color: colors.surface,
+            border: Border.all(
+              color: _hovered
+                  ? widget.color.withOpacity(0.45)
+                  : theme.dividerColor,
+            ),
+            borderRadius: BorderRadius.circular(12),
+          ),
+          child: InkWell(
+            onTap: widget.tappable ? widget.onTap : null,
+            hoverColor: widget.color.withOpacity(0.05),
+            canRequestFocus: false,
+            excludeFromSemantics: true,
+            child: widget.child,
+          ),
+        ),
       ),
     );
   }
@@ -564,16 +641,12 @@ class _ConnectionPageState extends State<ConnectionPage>
                 final refresh = translate('private-refresh-devices');
                 return Tooltip(
                   message: refresh,
-                  child: OutlinedButton.icon(
-                    onPressed: loading ? null : () => directory.pull(),
-                    icon:
-                        loading
-                            ? const SizedBox.square(
-                              dimension: 14,
-                              child: CircularProgressIndicator(strokeWidth: 2),
-                            )
-                            : const Icon(Icons.refresh, size: 18),
-                    label: Text(refresh),
+                  child: PrivateActionButton(
+                    key: const ValueKey('private-refresh-devices'),
+                    label: refresh,
+                    leading: Icons.refresh_rounded,
+                    busy: loading,
+                    onPressed: () => directory.pull(),
                   ),
                 );
               }),
@@ -650,6 +723,7 @@ class _ConnectionPageState extends State<ConnectionPage>
                       return _PrivateDeviceRow(
                         peer: peer,
                         isLocal: isLocal,
+                        index: peerIndex,
                         online:
                             isLocal
                                 ? localOnline

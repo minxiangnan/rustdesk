@@ -16,8 +16,27 @@ import 'platform_model.dart';
 
 String? refreshingToken;
 
+/// How often a saved session is confirmed again on its own before the start
+/// screen asks the user to retry.
+const _restoreAttempts = 3;
+
+/// How long the address book and the devices may take behind the start screen.
+const _startSyncTimeout = Duration(seconds: 3);
+
 class UserModel {
   final RxBool sessionVerified = false.obs;
+  /// A saved session is being confirmed with the server: at start-up, and
+  /// again each time that is retried.
+  final RxBool sessionRestoring = false.obs;
+  /// The server did not confirm the saved session and did not reject it
+  /// either, so the session is kept and the start screen offers a retry.
+  final RxBool sessionRestoreFailed = false.obs;
+  /// Shown on the sign-in form when the user lands there without asking for
+  /// it, such as after the server rejected a saved session.
+  final RxString signInNotice = ''.obs;
+  /// The account of the session the server rejected, kept so the sign-in
+  /// form opens with it filled in.
+  String lastRejectedAccount = '';
   final RxString userName = ''.obs;
   final RxString displayName = ''.obs;
   final RxString avatar = ''.obs;
@@ -42,6 +61,8 @@ class UserModel {
   }
 
   WeakReference<FFI> parent;
+  Timer? _restoreRetry;
+  int _restoreFailures = 0;
 
   UserModel(this.parent) {
     userName.listen((p0) {
@@ -54,7 +75,10 @@ class UserModel {
   }
 
   Future<void> refreshCurrentUser() async {
-    if (bind.isDisableAccount()) return;
+    if (bind.isDisableAccount()) {
+      sessionRestoring.value = false;
+      return;
+    }
     networkError.value = '';
     networkErrorFromServer.value = false;
     final token = bind.mainGetLocalOption(key: 'access_token');
@@ -62,15 +86,25 @@ class UserModel {
       await updateOtherModels();
       return;
     }
-    _updateLocalUserInfo();
-    final url = await bind.mainGetApiServer();
-    final body = {
-      'id': await bind.mainGetMyId(),
-      'uuid': await bind.mainGetUuid()
-    };
-    if (refreshingToken == token) return;
+    final restoring = privateNetworkEnabled && !sessionVerified.value;
+    if (restoring) {
+      _restoreRetry?.cancel();
+      sessionRestoring.value = true;
+      sessionRestoreFailed.value = false;
+    }
+    var claimed = false;
+    var failed = false;
+    var devicesSynced = false;
     try {
+      _updateLocalUserInfo();
+      final url = await bind.mainGetApiServer();
+      final body = {
+        'id': await bind.mainGetMyId(),
+        'uuid': await bind.mainGetUuid()
+      };
+      if (refreshingToken == token) return;
       refreshingToken = token;
+      claimed = true;
       final http.Response response;
       try {
         response = await http.post(Uri.parse('$url/api/currentUser'),
@@ -86,7 +120,11 @@ class UserModel {
       if (bind.mainGetLocalOption(key: 'access_token') != token) return;
       final status = response.statusCode;
       if (status == 401 || status == 400) {
-        reset(resetOther: status == 401);
+        if (restoring) {
+          lastRejectedAccount = userName.value.trim();
+          signInNotice.value = 'private-session-expired';
+        }
+        await reset(resetOther: status == 401);
         return;
       }
       final data = json.decode(decode_http_response(response));
@@ -105,25 +143,82 @@ class UserModel {
       if (bind.mainGetLocalOption(key: 'access_token') != token) return;
       final user = UserPayload.fromJson(data);
       _parseAndUpdateUser(user);
-      if (privateNetworkEnabled &&
-          !sessionVerified.value &&
-          user.name.isNotEmpty) {
+      final signedIn = user.name.isNotEmpty;
+      if (signedIn && privateNetworkEnabled && !sessionVerified.value) {
         gFFI.peerTabModel.showAccountDevices();
+        // The devices are what opens next. They load here, behind the start
+        // screen, so that page opens with them in place.
+        await _syncForStart();
+        devicesSynced = true;
       }
-      sessionVerified.value = user.name.isNotEmpty;
+      if (signedIn) signInNotice.value = '';
+      sessionVerified.value = signedIn;
     } catch (e) {
       debugPrint('Failed to refreshCurrentUser: $e');
       // Surface failures in the address book / group tabs, which offer a
       // retry. Anything not flagged above -- transport errors, non-JSON or
       // unexpected-schema bodies (e.g. a filter's block page) -- keeps the
       // check-your-network tip.
+      failed = true;
       if (networkError.value.isEmpty) {
         networkError.value = e.toString();
       }
     } finally {
-      if (refreshingToken == token) refreshingToken = null;
-      if (sessionVerified.value) await updateOtherModels();
+      if (claimed && refreshingToken == token) refreshingToken = null;
+      if (sessionVerified.value && !devicesSynced) await updateOtherModels();
+      if (restoring && claimed) _settleRestore(failed);
     }
+  }
+
+  Future<void> _syncForStart() async {
+    try {
+      await updateOtherModels().timeout(_startSyncTimeout);
+    } catch (e) {
+      // A slow address book must not hold the start screen. The devices keep
+      // loading behind the page that opens.
+      debugPrint('Loading the address book and devices failed: $e');
+    }
+  }
+
+  /// Ends a confirmation of the saved session. A server that rejected it has
+  /// already signed out. One that could not be reached is tried again a few
+  /// times, which covers a device that started before its network was up,
+  /// and the start screen keeps its spinner meanwhile.
+  void _settleRestore(bool failed) {
+    final signedOut =
+        bind.mainGetLocalOption(key: 'access_token').isEmpty;
+    if (!failed || sessionVerified.value || signedOut) {
+      _restoreFailures = 0;
+      sessionRestoring.value = false;
+      sessionRestoreFailed.value = false;
+      return;
+    }
+    if (_restoreFailures < _restoreAttempts) {
+      _restoreFailures += 1;
+      _restoreRetry?.cancel();
+      _restoreRetry = Timer(
+        Duration(seconds: 2 * _restoreFailures),
+        () => unawaited(refreshCurrentUser()),
+      );
+      return;
+    }
+    _restoreFailures = 0;
+    sessionRestoring.value = false;
+    sessionRestoreFailed.value = true;
+  }
+
+  /// Confirms the saved session again, from the start screen's retry.
+  void retryRestore() {
+    unawaited(refreshCurrentUser());
+  }
+
+  /// Signs out from the start screen, which the server could not confirm the
+  /// saved session against, and returns to the sign-in form.
+  Future<void> abandonRestore() async {
+    _restoreRetry?.cancel();
+    sessionRestoring.value = false;
+    sessionRestoreFailed.value = false;
+    await reset(resetOther: true);
   }
 
   static Map<String, dynamic>? getLocalUserInfo() {
@@ -149,6 +244,8 @@ class UserModel {
   }
 
   Future<void> reset({bool resetOther = false}) async {
+    _restoreRetry?.cancel();
+    _restoreFailures = 0;
     sessionVerified.value = false;
     await bind.mainSetLocalOption(key: 'access_token', value: '');
     await bind.mainSetLocalOption(key: 'user_info', value: '');

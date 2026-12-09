@@ -720,7 +720,13 @@ class _PrivateSignInPageState extends State<PrivateSignInPage> {
   @override
   void initState() {
     super.initState();
-    _username = TextEditingController(text: UserModel.getLocalUserInfo()?['name'] ?? '');
+    final savedAccount =
+        UserModel.getLocalUserInfo()?['name']?.toString() ?? '';
+    _username = TextEditingController(
+      text: savedAccount.isNotEmpty
+          ? savedAccount
+          : gFFI.userModel.lastRejectedAccount,
+    );
   }
 
   @override
@@ -863,6 +869,33 @@ class _PrivateSignInPageState extends State<PrivateSignInPage> {
                     ],
                   ),
                   const SizedBox(height: 24),
+                  Obx(() {
+                    final notice = gFFI.userModel.signInNotice.value;
+                    return notice.isEmpty
+                        ? const SizedBox.shrink()
+                        : Padding(
+                            padding: const EdgeInsets.only(bottom: 14),
+                            child: Row(
+                              key: const ValueKey('private-sign-in-notice'),
+                              children: [
+                                Icon(
+                                  Icons.info_outline,
+                                  size: 18,
+                                  color: colors.primary,
+                                ),
+                                const SizedBox(width: 10),
+                                Expanded(
+                                  child: Text(
+                                    translate(notice),
+                                    style: theme.textTheme.bodyMedium?.copyWith(
+                                      color: colors.onSurfaceVariant,
+                                    ),
+                                  ),
+                                ),
+                              ],
+                            ),
+                          );
+                  }),
                   TextFormField(
                     controller: _server,
                     readOnly: true,

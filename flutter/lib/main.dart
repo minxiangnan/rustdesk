@@ -6,8 +6,8 @@ import 'package:bot_toast/bot_toast.dart';
 import 'package:desktop_multi_window/desktop_multi_window.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
-import 'package:flutter_hbb/common/widgets/login.dart';
 import 'package:flutter_hbb/common/widgets/overlay.dart';
+import 'package:flutter_hbb/common/widgets/private_session.dart';
 import 'package:flutter_hbb/desktop/pages/desktop_tab_page.dart';
 import 'package:flutter_hbb/desktop/pages/install_page.dart';
 import 'package:flutter_hbb/desktop/pages/server_page.dart';
@@ -503,14 +503,19 @@ class _AppState extends State<App> with WidgetsBindingObserver {
           theme: MyTheme.lightTheme,
           darkTheme: MyTheme.darkTheme,
           themeMode: MyTheme.currentThemeMode(),
-          home: Obx(() {
-            if (privateNetworkEnabled && !gFFI.userModel.sessionVerified.value) {
-              return const PrivateSignInPage();
-            }
-            return isDesktop
-                ? const DesktopTabPage()
-                : isWeb ? WebHomePage() : HomePage();
-          }),
+          home: privateNetworkEnabled
+              ? PrivateSessionGate(
+                  home: isDesktop
+                      ? const DesktopTabPage()
+                      : isWeb
+                          ? WebHomePage()
+                          : HomePage(),
+                )
+              : isDesktop
+                  ? const DesktopTabPage()
+                  : isWeb
+                      ? WebHomePage()
+                      : HomePage(),
           localizationsDelegates: const [
             GlobalMaterialLocalizations.delegate,
             GlobalWidgetsLocalizations.delegate,
