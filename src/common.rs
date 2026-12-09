@@ -2592,6 +2592,14 @@ pub fn load_custom_client() {
         .write()
         .unwrap()
         .insert(keys::OPTION_ENABLE_CHECK_UPDATE.into(), "N".into());
+    #[cfg(windows)]
+    config::DEFAULT_LOCAL_SETTINGS
+        .write()
+        .unwrap()
+        .extend(
+            private_local_defaults()
+                .map(|(key, value)| (key.to_owned(), value.to_owned())),
+        );
     *config::EXE_RENDEZVOUS_SERVER.write().unwrap() = PRIVATE_SERVER_HOST.into();
     config::BUILTIN_SETTINGS.write().unwrap().extend([
         ("private-server-domain".into(), PRIVATE_SERVER_HOST.into()),
@@ -2617,6 +2625,17 @@ pub fn load_custom_client() {
         };
         read_custom_client(&data.trim());
     }
+}
+
+/// Local options the private client starts with. They are defaults, so a value the
+/// user picks later still wins.
+///
+/// Without `allow-d3d-render` a Windows viewer decodes on the GPU, copies every frame
+/// back to memory and converts it on the CPU, which tops out near 30 fps for a
+/// 3024x1964 stream. Keeping the decoded frame on the GPU removes that copy.
+#[cfg(any(windows, test))]
+fn private_local_defaults() -> [(&'static str, &'static str); 1] {
+    [(keys::OPTION_ALLOW_D3D_RENDER, "Y")]
 }
 
 fn read_custom_client_advanced_settings(
@@ -3391,6 +3410,15 @@ mod tests {
         ] {
             assert!(!is_private_https_url(outside), "{outside}");
         }
+    }
+
+    #[test]
+    fn private_windows_viewer_keeps_decoded_frames_on_the_gpu_by_default() {
+        let (key, value) = private_local_defaults()[0];
+        // It has to be a local option, which is where the decoder reads it, and
+        // "allow-" options are on for exactly "Y".
+        assert!(keys::KEYS_LOCAL_SETTINGS.contains(&key));
+        assert!(config::option2bool(key, value));
     }
 
     #[test]
