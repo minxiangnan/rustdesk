@@ -61,7 +61,8 @@ mod tray;
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 mod whiteboard;
 
-#[cfg(not(any(target_os = "android", target_os = "ios")))]
+// Android updates itself from its own release too; iOS installs from its store.
+#[cfg(not(target_os = "ios"))]
 mod updater;
 
 mod ui_cm_interface;

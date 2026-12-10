@@ -99,7 +99,12 @@ pub fn update_controlling_session_count(count: usize) {
 
 #[allow(dead_code)]
 pub fn start_auto_update() {
-    let _sender = TX_MSG.lock().unwrap();
+    // Android installs through the UI, which the update check the app already
+    // makes tells about a release: there is nothing for a thread to do here.
+    #[cfg(not(target_os = "android"))]
+    {
+        let _sender = TX_MSG.lock().unwrap();
+    }
 }
 
 #[allow(dead_code)]
