@@ -72,17 +72,26 @@ private session:
     the picture does not need it.  Where the picture fills the link is therefore
     the ratio cut from, times what the stream sent of what it was asked for, over
     how much faster it was than the link, and the bitrate never lands above nine
-    tenths of that level.
+    tenths of that level.  A picture that sent less than half of what it was
+    asked for in the second that passed is not held back by the bitrate, and its
+    replies say nothing about the link above it.  For such a picture the bitrate
+    comes back to nine tenths of the level and no further, and goes up by no
+    step at all where no level is known: a higher one would be spent in one
+    burst the moment the picture turns busy.
 
     That reading is low whenever the encoder sends in bursts, as VideoToolbox does
     within the second its rate limit spans, at every key frame and on the frame
     after its rate limit is raised: the steepest rise of the queue shows a burst,
     not the stream.  A second of a moving picture that passes without one bad
     reply is the other end of what is known: the link carried what the stream sent
-    in it.  When the bitrate has gone up since, the level is held at the mean of
-    the two rates, and the bitrate never lands above nine tenths of that.  A reply
-    deep enough to be cut at once says how deep the queue is and not how much
-    faster the stream is: from such a cut the clean second is all there is.
+    in it.  When the bitrate has gone up since, or the stream now sends half again
+    more than it did then, the level is held at the mean of the two rates, and
+    the bitrate never lands above nine tenths of that.  At the same bitrate and
+    the same rate the second says nothing: the link may have got worse since.  A
+    second that is not clean leaves the last clean one in place, for the cut that
+    the burst in it calls for.  A reply deep enough to be cut at once says how
+    deep the queue is and not how much faster the stream is: from such a cut the
+    clean second is all there is.
 */
 
 // Constants
@@ -139,6 +148,13 @@ const PRIVATE_START_RATIO: f32 = BR_MIN_HIGH_RESOLUTION;
 const PRIVATE_RAMP: f32 = 1.4;
 // A cut never lands above this share of the level it estimates.
 const PRIVATE_CUT_TO_LEVEL: f32 = 0.9;
+// The bitrate only goes up while the picture sent at least this share of what
+// it was asked for in the last second.
+const PRIVATE_BUSY_SHARE: f32 = 0.5;
+// The stream bursts when it now sends this much more than in the clean second
+// before: the steepest rise of the queue then shows the burst and not the
+// stream, and the clean second is what says where the link is.
+const PRIVATE_BURST: f32 = 1.5;
 
 fn private_session() -> bool {
     crate::common::private_server_enabled()
@@ -1108,14 +1124,20 @@ impl VideoQoS {
         }
         let now = self.now();
         let sent = self.sent_share();
-        // A clean second before the bitrate went up says the link carries at
-        // least what it sent.  Where it congests now is above that and below
-        // the stream's rate: between the two, nearer neither.  At the same
-        // bitrate the second says nothing: the link may have got worse since.
-        let clean = self.private_clean.filter(|clean| clean.asked < before);
+        // A clean second says the link carried at least what the stream sent in
+        // it.  Where it congests now is above that and at most what the stream
+        // sends now: between the two, nearer neither.  That is read when the
+        // bitrate has gone up since, and when the stream now sends half again
+        // more than it did: a burst, a key frame or the frame after the screen
+        // stood still, whose one jump the steepest rise reads as a rate the
+        // stream never ran at.  At the same bitrate and the same rate the
+        // second says nothing: the link may have got worse since.
         // What the stream runs at now is the other end, when it has run long
         // enough at this bitrate to say: a step taken just before the cut is
         // asked for, not yet seen.
+        let clean = self
+            .private_clean
+            .filter(|clean| clean.asked < before || before * sent > clean.sent * PRIVATE_BURST);
         let from_clean = clean.map(|clean| {
             (clean.sent * (before * sent).max(clean.sent)).sqrt() / PRIVATE_LEVEL_MARGIN
         });
@@ -1215,6 +1237,15 @@ impl VideoQoS {
         (sent as f32 / self.bitrate_store as f32).min(1.0)
     }
 
+    // Whether the picture used the bitrate it was asked for in the second that
+    // passed: the stream sent at least half of it.  A stream that sent nothing
+    // did not.  Nothing asked counts as used: the encoder has not reported a
+    // bitrate yet, so there is nothing to hold the ratio under.
+    fn private_picture_busy(&self) -> bool {
+        self.bitrate_store == 0
+            || self.stream_kbps() >= (PRIVATE_BUSY_SHARE * self.bitrate_store as f32) as u32
+    }
+
     fn private_bad_replies(&self) -> u32 {
         self.users
             .values()
@@ -1223,9 +1254,9 @@ impl VideoQoS {
     }
 
     // Called once a second: the bitrate goes back up while the screen moves and
-    // no viewer has a bad reply at hand, a fifth a second up to seven tenths of
+    // no viewer has a bad reply at hand: a fifth a second up to seven tenths of
     // the level, five percent up to nine, and a tenth beyond once the hold has
-    // passed.
+    // passed.  Where no level is known it ramps two fifths a second.
     fn private_display_data(&mut self) {
         let dynamic_screen = self
             .displays
@@ -1247,10 +1278,15 @@ impl VideoQoS {
                     && unmoved
                     && self.private_bad_replies() == self.private_second_bad
                     && self.private_sent_kbps > 0;
-                self.private_clean = clean.then(|| CleanSecond {
-                    sent: self.ratio * self.sent_share(),
-                    asked: self.ratio,
-                });
+                // A second that was not clean leaves the last clean one in
+                // place: a burst's own replies make the second they fall in
+                // unclean, and that is the second the cut for it comes in.
+                if clean {
+                    self.private_clean = Some(CleanSecond {
+                        sent: self.ratio * self.sent_share(),
+                        asked: self.ratio,
+                    });
+                }
             }
         }
         self.private_second_bad = self.private_bad_replies();
@@ -1267,14 +1303,25 @@ impl VideoQoS {
         {
             return;
         }
+        // Up to nine tenths of a known level the bitrate comes back whatever
+        // the picture sends: the link carried that rate.  Above the level, and
+        // anywhere at all where none is known, it goes up only for a picture
+        // that used the bitrate it was asked for.  A picture that sent less is
+        // not held back, and its replies say nothing about the link: a higher
+        // bitrate would go unused until the picture turns busy, and then be
+        // spent all at once, into a queue that no reply has warned about.
+        let busy = self.private_picture_busy();
         let ceiling = self.private_level.unwrap_or(f32::INFINITY);
         let rate = if self.private_level.is_none() {
+            if !busy {
+                return;
+            }
             PRIVATE_RAMP
         } else if self.ratio < ceiling * PRIVATE_GROW_FAST_BELOW {
             PRIVATE_GROW_FAST
         } else if self.ratio < ceiling * PRIVATE_GROW_SLOW_BELOW {
             PRIVATE_GROW_SLOW
-        } else if self.private_probe_after.is_some_and(|after| now >= after) {
+        } else if busy && self.private_probe_after.is_some_and(|after| now >= after) {
             PRIVATE_PROBE
         } else {
             return;
@@ -1978,6 +2025,166 @@ mod tests {
                 asked: 0.3
             })
         );
+    }
+
+    #[test]
+    fn private_session_takes_the_level_from_a_clean_second_when_the_stream_bursts_at_the_same_bitrate(
+    ) {
+        let mut qos = private_qos();
+        // Asked for 20 Mbps, the picture sends a quarter of it for a second.
+        qos.ratio = 1.0;
+        qos.store_bitrate(20_000);
+        qos.private_level = Some(0.8);
+        qos.update_display_data("test", 0, 0);
+        qos.advance_ms(1000);
+        qos.user_network_delay(1, 20);
+        qos.update_display_data("test", 60, 625_000);
+        let clean_second = Some(CleanSecond {
+            sent: 0.25,
+            asked: 1.0,
+        });
+        assert_eq!(qos.private_clean, clean_second);
+        // Then a key frame: the picture sends everything it is asked for.  The
+        // burst's first reply comes back 230 ms over the path, half a second
+        // into the second, and the second closes on it before the next reply.
+        qos.advance_ms(550);
+        qos.user_network_delay(1, 250);
+        qos.advance_ms(150);
+        qos.update_display_data("test", 42, 1_750_000);
+        assert_eq!(
+            qos.private_clean, clean_second,
+            "the second the burst's reply falls in leaves the clean one before it"
+        );
+        // The next reply, sent a hundred milliseconds after the first, is 370 ms
+        // longer still: a burst of 4.7 times the link.  From that rise alone the
+        // level would be a fifth of the bitrate, less the margin.  The link
+        // carried a quarter a second ago, so the level is held between the two.
+        qos.advance_ms(320);
+        qos.user_network_delay(1, 620);
+        assert!(
+            close(
+                qos.private_level.unwrap(),
+                0.25f32.sqrt() / PRIVATE_LEVEL_MARGIN
+            ),
+            "{:?}",
+            qos.private_level
+        );
+        assert!(1.0 / (4.7 * PRIVATE_LEVEL_MARGIN) < 0.2);
+        assert_eq!(qos.private_clean, None, "the cut spends the clean second");
+        let cut = (PRIVATE_LAND / 4.7).clamp(PRIVATE_CUT_FLOOR, PRIVATE_CUT_MAX);
+        assert!(close(qos.ratio(), cut), "{}", qos.ratio());
+    }
+
+    #[test]
+    fn private_session_raises_the_bitrate_only_while_the_picture_uses_it() {
+        let mut qos = private_qos();
+        // Asked for a tenth of 20 Mbps.  The picture changes every frame but
+        // needs a tenth of that: a blinking cursor, a spinner, a clock.
+        qos.ratio = BR_MIN_HIGH_RESOLUTION;
+        qos.store_bitrate(2000);
+        qos.update_display_data("test", 0, 0);
+        for _ in 0..5 {
+            qos.advance_ms(1000);
+            qos.user_network_delay(1, 20);
+            qos.update_display_data("test", 60, 25_000);
+        }
+        assert_eq!(
+            qos.ratio, BR_MIN_HIGH_RESOLUTION,
+            "a picture that sends a tenth of what it is asked for earns no step"
+        );
+        assert_eq!(qos.private_level, None);
+        // The picture turns busy and takes everything it is asked for.  The
+        // bitrate ramps, as the video loop stores each new one, until the
+        // picture no longer uses half of it.
+        let mut ratios = Vec::new();
+        for _ in 0..6 {
+            qos.advance_ms(1000);
+            qos.user_network_delay(1, 20);
+            qos.update_display_data("test", 60, 250_000);
+            qos.store_bitrate((qos.ratio * 20_000.0) as u32);
+            ratios.push(qos.ratio);
+        }
+        let step = |steps: u32| (BR_MIN_HIGH_RESOLUTION * PRIVATE_RAMP.powi(steps as i32)).min(1.0);
+        for (ratio, expected) in ratios.iter().zip([step(1), step(2), step(3)]) {
+            assert!(close(*ratio, expected), "{ratios:?}");
+        }
+        // Asked for 5.5 Mbps, the picture goes on sending 2 Mbps, and the
+        // bitrate stops there: 2 of 5.5 is under the half.
+        assert!(
+            ratios[3..].iter().all(|ratio| close(*ratio, step(3))),
+            "no step for a picture that uses less than half: {ratios:?}"
+        );
+        assert!(step(3) * 20_000.0 > 4000.0, "{}", step(3));
+    }
+
+    #[test]
+    fn private_session_comes_back_to_the_level_for_a_light_picture_and_probes_no_further() {
+        let mut qos = private_qos();
+        // The link congested at 2 Mbps of 20: the level is known, the bitrate
+        // was cut to the least, and the hold before probing has passed.  The
+        // picture moves every frame and needs 300 kbps however much it is
+        // asked for.
+        qos.private_level = Some(0.2);
+        qos.private_probe_after = Some(qos.now());
+        qos.ratio = BR_MIN_HIGH_RESOLUTION;
+        qos.store_bitrate((qos.ratio * 20_000.0) as u32);
+        qos.update_display_data("test", 0, 0);
+        let mut ratios = Vec::new();
+        for _ in 0..8 {
+            qos.advance_ms(1000);
+            qos.user_network_delay(1, 20);
+            qos.update_display_data("test", 60, 300_000 / 8);
+            qos.store_bitrate((qos.ratio * 20_000.0) as u32);
+            ratios.push(qos.ratio);
+        }
+        let level = 0.2;
+        // The link carried up to the level: the bitrate comes back to nine
+        // tenths of it, a fifth a second to seven tenths and five percent to
+        // nine.
+        let expected = [
+            BR_MIN_HIGH_RESOLUTION * PRIVATE_GROW_FAST,
+            BR_MIN_HIGH_RESOLUTION * PRIVATE_GROW_FAST * PRIVATE_GROW_FAST,
+            BR_MIN_HIGH_RESOLUTION * PRIVATE_GROW_FAST * PRIVATE_GROW_FAST * PRIVATE_GROW_SLOW,
+            BR_MIN_HIGH_RESOLUTION
+                * PRIVATE_GROW_FAST
+                * PRIVATE_GROW_FAST
+                * PRIVATE_GROW_SLOW.powi(2),
+            BR_MIN_HIGH_RESOLUTION
+                * PRIVATE_GROW_FAST
+                * PRIVATE_GROW_FAST
+                * PRIVATE_GROW_SLOW.powi(3),
+            BR_MIN_HIGH_RESOLUTION
+                * PRIVATE_GROW_FAST
+                * PRIVATE_GROW_FAST
+                * PRIVATE_GROW_SLOW.powi(4),
+            BR_MIN_HIGH_RESOLUTION
+                * PRIVATE_GROW_FAST
+                * PRIVATE_GROW_FAST
+                * PRIVATE_GROW_SLOW.powi(5),
+        ];
+        for (ratio, expected) in ratios.iter().zip(expected) {
+            assert!(close(*ratio, expected), "{ratios:?}");
+        }
+        assert!(
+            ratios[5] < level * PRIVATE_GROW_SLOW_BELOW,
+            "still under nine tenths of the level a step earlier: {ratios:?}"
+        );
+        assert!(
+            ratios[6] >= level * PRIVATE_GROW_SLOW_BELOW,
+            "nine tenths of the level are reached: {ratios:?}"
+        );
+        assert!(
+            ratios[7..].iter().all(|ratio| close(*ratio, ratios[6])),
+            "a light picture probes no further: {ratios:?}"
+        );
+        // The picture turns busy and takes everything it is asked for: the
+        // probe past the level is earned again.
+        qos.advance_ms(1000);
+        qos.user_network_delay(1, 20);
+        qos.update_display_data("test", 60, (ratios[6] * 20_000.0 * 125.0) as usize);
+        let probed = ratios[6] * PRIVATE_PROBE;
+        assert!(close(qos.ratio(), probed), "{}", qos.ratio());
+        assert!(probed > level, "the probe is above the level");
     }
 
     #[test]

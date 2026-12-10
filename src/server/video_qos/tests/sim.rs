@@ -872,7 +872,11 @@ pub struct PrivateReport {
     /// Cuts from two seconds after the queue first settled until the capacity
     /// returns: the level should have been found by then.
     pub settled_cuts: usize,
+    /// The level the session ends knowing, as a ratio.
+    pub level: Option<f32>,
     pub trace: Vec<(u32, u32, f32)>, // (time_ms, queue_ms, ratio)
+    /// The level known at each sample of the trace, in the same order.
+    pub levels: Vec<Option<f32>>,
 }
 
 /// A private session watching a screen that changes every frame, on 20 Mbps for
@@ -885,41 +889,73 @@ pub fn run_private(seed: u64) -> PrivateReport {
 
 /// `run_private` with an encoder that never sends more than `demand_kbps`.
 pub fn run_private_demand(seed: u64, demand_kbps: f64) -> PrivateReport {
-    use super::super::{VideoQoS, PRIVATE_FPS};
     const START_KBPS: f64 = 20_000.0;
     const LOW_KBPS: f64 = 2_000.0;
     const DROP_MS: u32 = 10_000;
     const RESTORE_MS: u32 = 40_000;
     const TOTAL_MS: u32 = 90_000;
+    run_private_schedule(
+        seed,
+        50 << 8,
+        |now| {
+            if (DROP_MS..RESTORE_MS).contains(&now) {
+                LOW_KBPS
+            } else {
+                START_KBPS
+            }
+        },
+        |_| demand_kbps,
+        DROP_MS,
+        RESTORE_MS,
+        TOTAL_MS,
+        false,
+    )
+}
+
+/// `run_private` on a link of `capacity_kbps(now_ms)`, before a picture that
+/// needs `demand_kbps(now_ms)` however much it is asked for, with the viewer's
+/// quality at `image_quality`.  The queue is watched from `drop_ms` and the
+/// quality's return from `restore_ms`.  A session that opens low starts at the
+/// rate a private session opens at, as one does whose viewer's quality is its
+/// first; the others start at that quality, as the viewer having raised it.
+fn run_private_schedule(
+    seed: u64,
+    image_quality: i32,
+    capacity_kbps: impl Fn(u32) -> f64,
+    demand_kbps: impl Fn(u32) -> f64,
+    drop_ms: u32,
+    restore_ms: u32,
+    total_ms: u32,
+    opens_low: bool,
+) -> PrivateReport {
+    use super::super::{VideoQoS, PRIVATE_FPS};
     const PROBE_PERIOD_MS: u32 = 50;
     const PROBES_OUT_MAX: usize = 60;
     const BASE_ROUND_TRIP_MS: f64 = 15.0;
 
     let mut probe_rng = Rng::new(seed ^ 0x5052_4F42_45);
     let mut encoder = Encoder {
-        model: EncoderModel::Demand(demand_kbps),
+        model: EncoderModel::Demand(0.0),
         content: Content::Video,
         rng: Rng::new(seed ^ 0x454E_434F_4445),
         next_scene_ms: SCENE_INTERVAL_MS,
         debt_bits: 0.0,
     };
     let wobble_rng = &mut Rng::new(seed);
-    let ticks = (TOTAL_MS / TICK_MS) as usize;
+    let ticks = (total_ms / TICK_MS) as usize;
     // A slow wander of the capacity, as a fraction of its nominal value.
     let capacity_kbps: Vec<f64> = (0..ticks)
         .scan(0.0_f64, |wobble, tick| {
             if tick % 100 == 0 {
                 *wobble = (*wobble + wobble_rng.normal() * 0.03).clamp(-0.05, 0.05);
             }
-            let nominal = match tick as u32 * TICK_MS {
-                t if t < DROP_MS => START_KBPS,
-                t if t < RESTORE_MS => LOW_KBPS,
-                _ => START_KBPS,
-            };
-            Some(nominal * (1.0 + *wobble))
+            Some(capacity_kbps(tick as u32 * TICK_MS) * (1.0 + *wobble))
         })
         .collect();
-    let probe_jitter_ms: Vec<f64> = (0..=TOTAL_MS / 1000)
+    let demand_kbps: Vec<f64> = (0..ticks)
+        .map(|tick| demand_kbps(tick as u32 * TICK_MS))
+        .collect();
+    let probe_jitter_ms: Vec<f64> = (0..=total_ms / 1000)
         .map(|_| probe_rng.log_normal(3.0, 0.5))
         .collect();
 
@@ -931,7 +967,10 @@ pub fn run_private_demand(seed: u64, demand_kbps: f64) -> PrivateReport {
     qos.abr_config = true;
     qos.new_display("sim".to_owned());
     qos.set_support_changing_quality("sim", true);
-    qos.user_image_quality(1, 50 << 8);
+    if opens_low {
+        qos.users.get_mut(&1).unwrap().quality = None;
+    }
+    qos.user_image_quality(1, image_quality);
 
     // Video and probes leave in one queue, in the order they were put in it.
     let mut queue: VecDeque<Packet> = VecDeque::new();
@@ -944,6 +983,7 @@ pub fn run_private_demand(seed: u64, demand_kbps: f64) -> PrivateReport {
 
     let mut min_fps = u32::MAX;
     let mut trace = Vec::new();
+    let mut levels = Vec::new();
     let mut peak_queue_ms = 0;
     let mut settled_from = None;
     let mut settled_queue: Vec<u32> = Vec::new();
@@ -956,6 +996,7 @@ pub fn run_private_demand(seed: u64, demand_kbps: f64) -> PrivateReport {
         let now = tick as u32 * TICK_MS;
         qos.advance_ms(TICK_MS as u64);
         let capacity_kbps = capacity_kbps[tick];
+        encoder.model = EncoderModel::Demand(demand_kbps[tick]);
 
         let fps = qos.fps();
         min_fps = min_fps.min(fps);
@@ -1032,11 +1073,12 @@ pub fn run_private_demand(seed: u64, demand_kbps: f64) -> PrivateReport {
             let queue_ms = (queued_bits / capacity_kbps.max(1.0)) as u32;
             let ratio = qos.ratio();
             trace.push((now, queue_ms, ratio));
-            if now >= RESTORE_MS {
+            levels.push(qos.private_level);
+            if now >= restore_ms {
                 if refill_ms.is_none() && ratio >= ratio_before_drop * 0.9 {
-                    refill_ms = Some(now - RESTORE_MS);
+                    refill_ms = Some(now - restore_ms);
                 }
-            } else if now >= DROP_MS {
+            } else if now >= drop_ms {
                 if settled_from.is_none() {
                     peak_queue_ms = peak_queue_ms.max(queue_ms);
                     if queue_ms < 100 {
@@ -1051,7 +1093,7 @@ pub fn run_private_demand(seed: u64, demand_kbps: f64) -> PrivateReport {
                         }
                     }
                 }
-            } else if now >= DROP_MS - 100 {
+            } else if now >= drop_ms - 100 {
                 ratio_before_drop = ratio;
             }
             last_ratio = ratio;
@@ -1062,12 +1104,14 @@ pub fn run_private_demand(seed: u64, demand_kbps: f64) -> PrivateReport {
         seed,
         min_fps,
         peak_queue_ms,
-        settle_ms: settled_from.map(|from| from - DROP_MS),
+        settle_ms: settled_from.map(|from| from - drop_ms),
         worst_settled_queue_ms,
         p95_settled_queue_ms: percentile_u32(&settled_queue, 0.95),
         refill_ms,
         settled_cuts,
+        level: qos.private_level,
         trace,
+        levels,
     }
 }
 
@@ -1176,6 +1220,114 @@ fn sim_private_session_where_the_picture_needs_less_than_the_bitrate_allows() {
                 r.seed, r.settled_cuts
             ));
         }
+    }
+    assert!(violations.is_empty(), "{violations:#?}");
+}
+
+/// A 3 Mbps link, a viewer asking for up to 60 Mbps, and a picture that needs
+/// everything for twenty seconds, three hundred kbps for a minute, then
+/// everything again.  While the picture needs little the bitrate comes back to
+/// the level and stops there: the stream is not held back by its bitrate, so the
+/// replies say nothing about the link above it, and what the bitrate was raised
+/// to is spent at once when the picture turns busy.
+#[test]
+fn sim_private_session_where_the_picture_turns_busy_after_a_light_minute() {
+    const BUSY_MS: u32 = 20_000;
+    const LIGHT_UNTIL_MS: u32 = 80_000;
+    const TOTAL_MS: u32 = 130_000;
+    let reports: Vec<PrivateReport> = SEEDS
+        .map(|seed| {
+            run_private_schedule(
+                seed,
+                500 << 8,
+                |_| 3_000.0,
+                |now| {
+                    if (BUSY_MS..LIGHT_UNTIL_MS).contains(&now) {
+                        300.0
+                    } else {
+                        20_000.0
+                    }
+                },
+                TOTAL_MS,
+                TOTAL_MS,
+                TOTAL_MS,
+                true,
+            )
+        })
+        .collect();
+    let mut violations = Vec::new();
+    for r in &reports {
+        // The most the bitrate stands above nine tenths of the level known at
+        // the time, as a share of those nine tenths, while the picture needs
+        // little.
+        let mut above_nine_tenths = 0.0f32;
+        let mut light_samples = 0;
+        for ((t, _, ratio), level) in r.trace.iter().zip(&r.levels) {
+            if !(BUSY_MS..LIGHT_UNTIL_MS).contains(t) {
+                continue;
+            }
+            if let Some(level) = level {
+                light_samples += 1;
+                let nine_tenths = level * PRIVATE_GROW_SLOW_BELOW * PRIVATE_GROW_SLOW;
+                above_nine_tenths = above_nine_tenths.max(ratio / nine_tenths - 1.0);
+            }
+        }
+        let busy_again: Vec<(u32, u32)> = r
+            .trace
+            .iter()
+            .filter(|(t, _, _)| *t >= LIGHT_UNTIL_MS)
+            .map(|(t, queue, _)| (*t, *queue))
+            .collect();
+        // The two seconds in which the bitrate the picture finds is spent.
+        let (peak_at, peak_queue_ms) = busy_again
+            .iter()
+            .take_while(|(t, _)| *t < LIGHT_UNTIL_MS + 2000)
+            .max_by_key(|(_, queue)| *queue)
+            .copied()
+            .unwrap_or((LIGHT_UNTIL_MS, 0));
+        let settled_worst_queue_ms = busy_again
+            .iter()
+            .filter(|(t, _)| *t >= LIGHT_UNTIL_MS + 20_000)
+            .map(|(_, queue)| *queue)
+            .max()
+            .unwrap_or(0);
+        println!(
+            "private light minute seed {}: level {:?}, bitrate above nine tenths of it by {:.1}% over {} samples, queue in the two seconds after {} ms at {} ms, worst settled queue {} ms",
+            r.seed,
+            r.level,
+            100.0 * above_nine_tenths,
+            light_samples,
+            peak_queue_ms,
+            peak_at,
+            settled_worst_queue_ms,
+        );
+        let mut check = |ok: bool, what: &str| {
+            if !ok {
+                violations.push(format!("seed {}: {what}", r.seed));
+            }
+        };
+        check(
+            light_samples == (LIGHT_UNTIL_MS - BUSY_MS) / 100,
+            "the level is not known all through the light minute",
+        );
+        check(
+            above_nine_tenths <= 0.0,
+            "bitrate raised past nine tenths of the level",
+        );
+        check(
+            peak_queue_ms < PRIVATE_DEEP_DELAY_MS,
+            &format!("queue {peak_queue_ms} ms in the two seconds after the picture turns busy"),
+        );
+    }
+    if let Ok(path) = std::env::var("RUSTDESK_QOS_LIGHT_CSV") {
+        use std::fmt::Write;
+        let mut csv = String::from("seed,time_ms,queue_ms,ratio\n");
+        for r in &reports {
+            for (t, queue, ratio) in &r.trace {
+                writeln!(csv, "{},{t},{queue},{ratio:.3}", r.seed).unwrap();
+            }
+        }
+        std::fs::write(path, csv).unwrap();
     }
     assert!(violations.is_empty(), "{violations:#?}");
 }
