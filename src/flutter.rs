@@ -25,7 +25,7 @@ use std::{
     str::FromStr,
     sync::{
         atomic::{AtomicBool, AtomicUsize, Ordering},
-        Arc, RwLock,
+        Arc, Mutex, RwLock,
     },
 };
 
@@ -255,6 +255,10 @@ pub struct FlutterHandler {
     // ui session id -> display handler data
     session_handlers: Arc<RwLock<HashMap<SessionID, SessionHandler>>>,
     display_rgbas: Arc<RwLock<HashMap<usize, RgbaData>>>,
+    // The size the frames of a display were last handed to the ui at.  The
+    // controlled side sends a smaller picture than the display when the link
+    // cannot carry the full one, and the ui decodes the buffer at its own size.
+    rgba_sizes: Arc<Mutex<HashMap<usize, (usize, usize)>>>,
     peer_info: Arc<RwLock<PeerInfo>>,
     use_texture_render: Arc<AtomicBool>,
 }
@@ -264,6 +268,7 @@ impl Default for FlutterHandler {
         Self {
             session_handlers: Default::default(),
             display_rgbas: Default::default(),
+            rgba_sizes: Default::default(),
             peer_info: Default::default(),
             use_texture_render: Arc::new(
                 AtomicBool::new(crate::ui_interface::use_texture_render()),
@@ -492,18 +497,20 @@ impl VideoRenderer {
         }
 
         if info.size.0 != rgba.w || info.size.1 != rgba.h {
-            log::error!(
+            // The controlled side may send a smaller picture than the display
+            // when the link cannot carry the full one: the texture is drawn
+            // into the canvas the display sizes, so a frame of another size is
+            // still the right picture.  Peer info may also be late, which is
+            // what the old guard was for.  What the frames come in at is the
+            // size to draw.
+            log::debug!(
                 "width/height mismatch: ({},{}) != ({},{})",
                 info.size.0,
                 info.size.1,
                 rgba.w,
                 rgba.h
             );
-            // Peer info's handling is async and may be late than video frame's handling
-            // Allow peer info not set, but not allow wrong width/height for correct local cursor position
-            if info.size != (0, 0) {
-                return false;
-            }
+            info.size = (rgba.w, rgba.h);
         }
         if let Some(func) = &self.on_rgba_func {
             unsafe {
@@ -1235,6 +1242,19 @@ impl FlutterHandler {
         }
         drop(rgba_write_lock);
 
+        // The ui decodes the buffer at the size the frames come in at, which is
+        // not the display's when the controlled side sends a smaller picture.
+        // The event goes out on the same stream before the frame it describes.
+        let size_changed = {
+            let mut sizes = self.rgba_sizes.lock().unwrap();
+            if sizes.get(&display) != Some(&(rgba.w, rgba.h)) {
+                sizes.insert(display, (rgba.w, rgba.h));
+                true
+            } else {
+                false
+            }
+        };
+
         let mut is_sent = false;
         let is_multi_sessions = self.is_multi_ui_session();
         for h in self.session_handlers.read().unwrap().values() {
@@ -1249,6 +1269,15 @@ impl FlutterHandler {
                 }
             }
             if let Some(stream) = &h.event_stream {
+                if size_changed {
+                    let event = serde_json::json!({
+                        "name": "video_size",
+                        "display": display,
+                        "width": rgba.w,
+                        "height": rgba.h,
+                    });
+                    stream.add(EventToUI::Event(event.to_string()));
+                }
                 stream.add(EventToUI::Rgba(display));
                 is_sent = true;
             }

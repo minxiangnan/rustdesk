@@ -136,6 +136,41 @@ fn sleep_until(deadline: Instant) {
 }
 
 mod static_refresh;
+mod scale;
+
+// Set once the encoder turns out to take a picture this build cannot halve, so
+// the service does not switch to a smaller picture and back for ever.
+static SCALE_UNSUPPORTED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+fn scale_unsupported() -> bool {
+    SCALE_UNSUPPORTED.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Whether the encoder this service is about to open takes the captured
+/// surface as a texture, which cannot be halved on the way to it.
+#[cfg(all(windows, feature = "vram"))]
+fn encoder_takes_a_texture(
+    c: &CapturerInfo,
+    portable_service_running: bool,
+    source: VideoSource,
+) -> bool {
+    if portable_service_running || c.is_gdi() || source == VideoSource::Camera {
+        return false;
+    }
+    let codec = Encoder::negotiated_codec();
+    matches!(codec, CodecFormat::H264 | CodecFormat::H265)
+        && VRamEncoder::try_get(&c.device(), codec).is_some()
+}
+
+#[cfg(not(all(windows, feature = "vram")))]
+fn encoder_takes_a_texture(
+    _c: &CapturerInfo,
+    _portable_service_running: bool,
+    _source: VideoSource,
+) -> bool {
+    false
+}
 
 #[cfg(windows)]
 const DXGI_RECOVERY_LIMIT: usize = 3;
@@ -744,16 +779,46 @@ fn run(vs: VideoService) -> ResultType<()> {
     let mut video_qos = VIDEO_QOS.lock().unwrap();
     let mut spf = video_qos.spf();
     let mut quality = video_qos.ratio();
+    let wanted_scale = video_qos.private_scale();
     let record_incoming = config::option2bool(
         "allow-auto-record-incoming",
         &Config::get_option("allow-auto-record-incoming"),
     );
     let client_record = video_qos.record();
     drop(video_qos);
+    // A link that carries a fraction of what the screen needs is given half the
+    // pixels: the same rate then buys four times the bits for each of them, and
+    // a scroll that smears at the full size stays sharp.  Only a packed picture
+    // can be halved; a texture encoder takes the captured surface as it is.
+    let can_scale = vs.source.is_monitor()
+        && !encoder_takes_a_texture(&c, last_portable_service_running, vs.source);
+    let scale = if wanted_scale > 1 && can_scale && !scale_unsupported() {
+        wanted_scale
+    } else {
+        1
+    };
+    let (encode_width, encode_height) = if scale > 1 && c.width % 2 == 0 && c.height % 2 == 0 {
+        (c.width / scale, c.height / scale)
+    } else {
+        (c.width, c.height)
+    };
+    // The encoder is asked for the rate the link carries whatever the picture
+    // weighs: a ratio is a share of what the size it is opened at needs.
+    let pixel_factor =
+        (c.width * c.height) as f32 / (encode_width * encode_height) as f32;
+    log::info!(
+        "picture {}x{} -> {}x{} (scale {scale}, rate x{pixel_factor:.2})",
+        c.width,
+        c.height,
+        encode_width,
+        encode_height
+    );
     let (mut encoder, encoder_cfg, codec_format, use_i444, recorder) = match setup_encoder(
         &c,
         sp.name(),
-        quality,
+        quality * pixel_factor,
+        encode_width,
+        encode_height,
         client_record,
         record_incoming,
         last_portable_service_running,
@@ -764,8 +829,8 @@ fn run(vs: VideoService) -> ResultType<()> {
         Err(err) => {
             log::error!("Failed to create encoder: {err:?}, fallback to VP9");
             Encoder::set_fallback(&EncoderCfg::VPX(VpxEncoderConfig {
-                width: c.width as _,
-                height: c.height as _,
+                width: encode_width as _,
+                height: encode_height as _,
                 quality,
                 codec: VpxVideoCodecId::VP9,
                 keyframe_interval: None,
@@ -773,7 +838,9 @@ fn run(vs: VideoService) -> ResultType<()> {
             setup_encoder(
                 &c,
                 sp.name(),
-                quality,
+                quality * pixel_factor,
+                encode_width,
+                encode_height,
                 client_record,
                 record_incoming,
                 last_portable_service_running,
@@ -781,6 +848,20 @@ fn run(vs: VideoService) -> ResultType<()> {
                 display_idx,
             )?
         }
+    };
+    // The picture is converted at the captured size and halved into the layout
+    // the encoder takes.  A format this cannot halve keeps the full picture for
+    // the rest of the process, so the service does not switch back and forth.
+    let full_fmt = if scale > 1 {
+        let full = scale::full_format(&encoder.yuvfmt(), c.width, c.height);
+        if full.is_none() {
+            SCALE_UNSUPPORTED.store(true, std::sync::atomic::Ordering::Relaxed);
+            log::info!("the encoder takes a picture that cannot be halved, full picture");
+            bail!("SWITCH");
+        }
+        full
+    } else {
+        None
     };
     // Moved forward on every packet, so `elapsed()` is how long the encoder has gone without one.
     let mut encoder_last_output = Instant::now();
@@ -818,6 +899,7 @@ fn run(vs: VideoService) -> ResultType<()> {
     #[cfg(target_os = "linux")]
     let mut would_block_count = 0u32;
     let mut yuv = Vec::new();
+    let mut yuv_full = Vec::new();
     let mut mid_data = Vec::new();
     let mut repeat_encode_counter = 0;
     let repeat_encode_max = 10;
@@ -825,8 +907,9 @@ fn run(vs: VideoService) -> ResultType<()> {
     let mut first_frame = true;
     // Set once the encoder emits its first packet; until then it may legitimately return nothing.
     let mut encoder_warmed_up = false;
-    let capture_width = c.width;
-    let capture_height = c.height;
+    // What the recorder and the static refresh write: the picture as encoded.
+    let capture_width = encode_width;
+    let capture_height = encode_height;
     let mut static_refresh = static_refresh::StaticRefresh::new(
         vs.source,
         codec_format,
@@ -846,6 +929,9 @@ fn run(vs: VideoService) -> ResultType<()> {
         check_qos(
             &mut encoder,
             &mut quality,
+            pixel_factor,
+            scale,
+            can_scale,
             &mut spf,
             client_record,
             &mut send_counter,
@@ -964,7 +1050,24 @@ fn run(vs: VideoService) -> ResultType<()> {
                         }
                     }
 
-                    let frame = frame.to(encoder.yuvfmt(), &mut yuv, &mut mid_data)?;
+                    let frame = match (&full_fmt, &frame) {
+                        // Convert at the captured size, then halve into the
+                        // layout the encoder takes: the rate the link carries
+                        // is spent on a quarter of the pixels.
+                        (Some(full), scrap::Frame::PixelBuffer(_)) => {
+                            let _ = frame.to(full.clone(), &mut yuv_full, &mut mid_data)?;
+                            scale::halve(&yuv_full, full, &mut yuv, &encoder.yuvfmt());
+                            EncodeInput::YUV(&yuv)
+                        }
+                        (Some(_), scrap::Frame::Texture(_)) => {
+                            // The capturer delivers a surface after all: an
+                            // encoder opened at half the size cannot take it.
+                            SCALE_UNSUPPORTED.store(true, std::sync::atomic::Ordering::Relaxed);
+                            log::info!("the capturer delivers a surface, full picture");
+                            bail!("SWITCH");
+                        }
+                        _ => frame.to(encoder.yuvfmt(), &mut yuv, &mut mid_data)?,
+                    };
                     static_refresh.on_frame(&frame);
                     let result = handle_one_frame(
                         display_idx,
@@ -1166,6 +1269,8 @@ fn setup_encoder(
     c: &CapturerInfo,
     name: String,
     quality: f32,
+    width: usize,
+    height: usize,
     client_record: bool,
     record_incoming: bool,
     last_portable_service_running: bool,
@@ -1182,6 +1287,8 @@ fn setup_encoder(
         &c,
         name.to_string(),
         quality,
+        width,
+        height,
         client_record || record_incoming,
         last_portable_service_running,
         source,
@@ -1195,16 +1302,18 @@ fn setup_encoder(
 }
 
 fn get_encoder_config(
-    c: &CapturerInfo,
+    _c: &CapturerInfo,
     _name: String,
     quality: f32,
+    width: usize,
+    height: usize,
     record: bool,
     _portable_service: bool,
     _source: VideoSource,
 ) -> EncoderCfg {
     #[cfg(all(windows, feature = "vram"))]
-    if _portable_service || c.is_gdi() || _source == VideoSource::Camera {
-        log::info!("gdi:{}, portable:{}", c.is_gdi(), _portable_service);
+    if _portable_service || _c.is_gdi() || _source == VideoSource::Camera {
+        log::info!("gdi:{}, portable:{}", _c.is_gdi(), _portable_service);
         VRamEncoder::set_not_use(_name, true);
     }
     #[cfg(feature = "vram")]
@@ -1220,11 +1329,11 @@ fn get_encoder_config(
     match negotiated_codec {
         CodecFormat::H264 | CodecFormat::H265 => {
             #[cfg(feature = "vram")]
-            if let Some(feature) = VRamEncoder::try_get(&c.device(), negotiated_codec) {
+            if let Some(feature) = VRamEncoder::try_get(&_c.device(), negotiated_codec) {
                 return EncoderCfg::VRAM(VRamEncoderConfig {
-                    device: c.device(),
-                    width: c.width,
-                    height: c.height,
+                    device: _c.device(),
+                    width,
+                    height,
                     quality,
                     feature,
                     keyframe_interval,
@@ -1236,24 +1345,24 @@ fn get_encoder_config(
                 return EncoderCfg::HWRAM(HwRamEncoderConfig {
                     name: hw.name,
                     mc_name: hw.mc_name,
-                    width: c.width,
-                    height: c.height,
+                    width,
+                    height,
                     quality,
                     keyframe_interval,
                     fps,
                 });
             }
             EncoderCfg::VPX(VpxEncoderConfig {
-                width: c.width as _,
-                height: c.height as _,
+                width: width as _,
+                height: height as _,
                 quality,
                 codec: VpxVideoCodecId::VP9,
                 keyframe_interval,
             })
         }
         format @ (CodecFormat::VP8 | CodecFormat::VP9) => EncoderCfg::VPX(VpxEncoderConfig {
-            width: c.width as _,
-            height: c.height as _,
+            width: width as _,
+            height: height as _,
             quality,
             codec: if format == CodecFormat::VP8 {
                 VpxVideoCodecId::VP8
@@ -1263,14 +1372,14 @@ fn get_encoder_config(
             keyframe_interval,
         }),
         CodecFormat::AV1 => EncoderCfg::AOM(AomEncoderConfig {
-            width: c.width as _,
-            height: c.height as _,
+            width: width as _,
+            height: height as _,
             quality,
             keyframe_interval,
         }),
         _ => EncoderCfg::VPX(VpxEncoderConfig {
-            width: c.width as _,
-            height: c.height as _,
+            width: width as _,
+            height: height as _,
             quality,
             codec: VpxVideoCodecId::VP9,
             keyframe_interval,
@@ -1599,6 +1708,9 @@ pub fn make_display_changed_msg(
 fn check_qos(
     encoder: &mut Encoder,
     ratio: &mut f32,
+    pixel_factor: f32,
+    scale: usize,
+    can_scale: bool,
     spf: &mut Duration,
     client_record: bool,
     send_counter: &mut usize,
@@ -1607,11 +1719,28 @@ fn check_qos(
     name: &str,
 ) -> ResultType<()> {
     let mut video_qos = VIDEO_QOS.lock().unwrap();
+    let wanted = video_qos.private_scale();
+    let effective = if wanted > 1 && can_scale && !scale_unsupported() {
+        wanted
+    } else {
+        1
+    };
+    if effective != scale {
+        log::info!(
+            "switch due to the picture the link is given: {} -> {}",
+            scale,
+            effective
+        );
+        bail!("SWITCH");
+    }
     *spf = video_qos.spf();
     if *ratio != video_qos.ratio() {
         *ratio = video_qos.ratio();
         if encoder.support_changing_quality() {
-            allow_err!(encoder.set_quality(*ratio));
+            // A ratio is a share of what the size the encoder was opened at
+            // needs, so a halved picture is asked for the rate the link
+            // carries at the full one.
+            allow_err!(encoder.set_quality(*ratio * pixel_factor));
             video_qos.store_bitrate(encoder.bitrate());
         } else {
             // Now only vaapi doesn't support changing quality

@@ -145,6 +145,17 @@ const PRIVATE_PROBE_STALL_MS: u128 = 2000;
 // The rate a private session opens at, and what it grows by each second while
 // no level is known and the replies stay clean.
 const PRIVATE_START_RATIO: f32 = BR_MIN_HIGH_RESOLUTION;
+// The picture a starved private link is given.  Half the pixels take a quarter
+// of the bits to keep sharp, so a scroll that smears at the full size stays
+// clean at half, and the rate the link carries is unchanged: the encoder is
+// asked for four times the ratio it would be asked for at the full size.
+const PRIVATE_SCALE_DOWN: f32 = 0.35;
+const PRIVATE_SCALE_UP: f32 = 0.6;
+// How long the rate has to stay under the first, or over the second, before the
+// picture changes: switching reopens the capturer and the encoder, so it must
+// not follow every second of a busy picture.
+const PRIVATE_SCALE_SECONDS: u32 = 3;
+const PRIVATE_SCALE_BACK_SECONDS: u32 = 15;
 // A step is answered with a burst of a tenth of a second's worth of data, and
 // one that crosses the link is cut from as far over it as this is: a gentler
 // ramp crosses with a shorter queue.
@@ -713,6 +724,11 @@ pub struct VideoQoS {
     private_second_bad: u32,
     // Cuts in a row that measured nothing about where the link is.
     private_blind_cuts: u32,
+    // The divisor the picture is captured and encoded at, and how long the
+    // rate has held under the threshold for it, or over the one for leaving it.
+    private_scale: usize,
+    private_scale_low: u32,
+    private_scale_high: u32,
     first_reply_adjusts_ratio: bool, // false on Linux, where it can create vaapi twice
     #[cfg(test)]
     test_now: Option<Instant>,
@@ -739,6 +755,9 @@ impl Default for VideoQoS {
             private_clean: None,
             private_second_bad: 0,
             private_blind_cuts: 0,
+            private_scale: 1,
+            private_scale_low: 0,
+            private_scale_high: 0,
             first_reply_adjusts_ratio: !cfg!(target_os = "linux"),
             #[cfg(test)]
             test_now: None,
@@ -1312,6 +1331,51 @@ impl VideoQoS {
             || self.stream_kbps() >= (PRIVATE_BUSY_SHARE * self.bitrate_store as f32) as u32
     }
 
+    /// The divisor the picture is captured and encoded at.  A link that carries
+    /// a third of what the screen needs is given half the pixels: the same rate
+    /// then buys four times the bits for each of them, and a scroll that smears
+    /// at the full size stays sharp.  A session that is not private never
+    /// scales.
+    pub fn private_scale(&self) -> usize {
+        if self.private_session {
+            self.private_scale
+        } else {
+            1
+        }
+    }
+
+    // Called once a second with the rate the link is known to carry.
+    fn private_update_scale(&mut self) {
+        let rate = self
+            .private_level
+            .map_or(self.ratio, |level| level.min(self.ratio));
+        if self.private_scale > 1 {
+            self.private_scale_low = 0;
+            self.private_scale_high = if rate >= PRIVATE_SCALE_UP {
+                self.private_scale_high.saturating_add(1)
+            } else {
+                0
+            };
+            if self.private_scale_high >= PRIVATE_SCALE_BACK_SECONDS {
+                self.private_scale = 1;
+                self.private_scale_high = 0;
+                log::info!("private qos: the link carries {rate:.3} of the screen again, full picture");
+            }
+        } else {
+            self.private_scale_high = 0;
+            self.private_scale_low = if rate < PRIVATE_SCALE_DOWN {
+                self.private_scale_low.saturating_add(1)
+            } else {
+                0
+            };
+            if self.private_scale_low >= PRIVATE_SCALE_SECONDS {
+                self.private_scale = 2;
+                self.private_scale_low = 0;
+                log::info!("private qos: the link carries {rate:.3} of the screen, half the picture");
+            }
+        }
+    }
+
     fn private_bad_replies(&self) -> u32 {
         self.users
             .values()
@@ -1329,6 +1393,7 @@ impl VideoQoS {
             .values()
             .any(|d| d.send_counter >= ADJUST_RATIO_INTERVAL * DYNAMIC_SCREEN_THRESHOLD);
         let now = self.now();
+        self.private_update_scale();
         // What the stream sent in the second being closed.  A part of a second
         // too short to say is not a second.
         if let Some(at) = self.private_second_at {

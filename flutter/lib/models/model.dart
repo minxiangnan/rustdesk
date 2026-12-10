@@ -459,6 +459,13 @@ class FfiModel with ChangeNotifier {
         if (isWeb) {
           parent.target?.fileModel.sendEmptyDirs(evt);
         }
+      } else if (name == "video_size") {
+        final display = int.tryParse(evt['display'].toString()) ?? 0;
+        final width = int.tryParse(evt['width'].toString()) ?? 0;
+        final height = int.tryParse(evt['height'].toString()) ?? 0;
+        if (width > 0 && height > 0) {
+          parent.target?.imageModel.setVideoSize(display, width, height);
+        }
       } else if (name == "record_status") {
         if (desktopType == DesktopType.remote ||
             desktopType == DesktopType.viewCamera ||
@@ -1954,6 +1961,15 @@ class ImageModel with ChangeNotifier {
 
   bool _webDecodingRgba = false;
   final List<Uint8List> _webRgbaList = List.empty(growable: true);
+  // The size the frames of a display come in at.  The controlled side sends a
+  // smaller picture than the display when the link cannot carry the full one,
+  // and the buffer has to be decoded at its own size, not the display's.
+  final Map<int, List<int>> _videoSizes = {};
+
+  void setVideoSize(int display, int width, int height) {
+    _videoSizes[display] = [width, height];
+  }
+
   webOnRgba(int display, Uint8List rgba) async {
     // deep copy needed, otherwise "instantiateCodec failed: TypeError: Cannot perform Construct on a detached ArrayBuffer"
     _webRgbaList.add(Uint8List.fromList(rgba));
@@ -1991,10 +2007,11 @@ class ImageModel with ChangeNotifier {
   decodeAndUpdate(int display, Uint8List rgba) async {
     final pid = parent.target?.id;
     final rect = parent.target?.ffiModel.pi.getDisplayRect(display);
+    final size = _videoSizes[display];
     final image = await img.decodeImageFromPixels(
       rgba,
-      rect?.width.toInt() ?? 0,
-      rect?.height.toInt() ?? 0,
+      size != null ? size[0] : (rect?.width.toInt() ?? 0),
+      size != null ? size[1] : (rect?.height.toInt() ?? 0),
       isWeb | isWindows | isLinux
           ? ui.PixelFormat.rgba8888
           : ui.PixelFormat.bgra8888,
