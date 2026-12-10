@@ -151,6 +151,11 @@ const PRIVATE_START_RATIO: f32 = BR_MIN_HIGH_RESOLUTION;
 const PRIVATE_RAMP: f32 = 1.4;
 // A cut never lands above this share of the level it estimates.
 const PRIVATE_CUT_TO_LEVEL: f32 = 0.9;
+// A cut that measured nothing about the link lands at the level's share for
+// this many cuts in a row, and only then at the floor.  One bad second with no
+// fresh reading is the common case, and pinning the picture at the minimum for
+// the whole hold smears the next scroll.
+const PRIVATE_BLIND_CUTS: u32 = 2;
 // The bitrate only goes up while the picture sent at least this share of what
 // it was asked for in the last second.
 const PRIVATE_BUSY_SHARE: f32 = 0.5;
@@ -706,6 +711,8 @@ pub struct VideoQoS {
     private_clean: Option<CleanSecond>,
     // The viewers' bad replies when the second being measured began.
     private_second_bad: u32,
+    // Cuts in a row that measured nothing about where the link is.
+    private_blind_cuts: u32,
     first_reply_adjusts_ratio: bool, // false on Linux, where it can create vaapi twice
     #[cfg(test)]
     test_now: Option<Instant>,
@@ -731,6 +738,7 @@ impl Default for VideoQoS {
             private_second_at: None,
             private_clean: None,
             private_second_bad: 0,
+            private_blind_cuts: 0,
             first_reply_adjusts_ratio: !cfg!(target_os = "linux"),
             #[cfg(test)]
             test_now: None,
@@ -1226,6 +1234,24 @@ impl VideoQoS {
             } else {
                 self.ratio.min(ceiling)
             };
+        }
+        // A cut that measured nothing says only that the queue has to drain: it
+        // has no reading of where the link is.  The level the replies last
+        // showed the link carrying still stands, so the bitrate comes down to
+        // the level's share and not to the floor.  Landing on the floor pins
+        // the picture at the minimum for the whole hold, and the next scroll
+        // smears.  A link that really has got worse is measured by the next
+        // cuts, and after PRIVATE_BLIND_CUTS of them the floor is allowed.
+        self.private_blind_cuts = if level_estimate.is_some() {
+            0
+        } else {
+            self.private_blind_cuts.saturating_add(1)
+        };
+        if level_estimate.is_none() && self.private_blind_cuts <= PRIVATE_BLIND_CUTS {
+            if let Some(level) = self.private_level {
+                let landing = (level * PRIVATE_CUT_TO_LEVEL).clamp(min, max);
+                self.ratio = self.ratio.max(landing.min(before));
+            }
         }
         self.private_last_cut = Some(now);
         self.private_last_change = Some(now);
@@ -2112,6 +2138,36 @@ mod tests {
         );
         assert!(qos.ratio() > BR_MIN_HIGH_RESOLUTION, "{}", qos.ratio());
         assert_eq!(qos.fps(), 60);
+    }
+
+    #[test]
+    fn private_session_keeps_a_cut_that_measured_nothing_at_the_level() {
+        let mut qos = private_qos();
+        qos.ratio = 0.2;
+        qos.private_level = Some(0.19);
+        qos.store_bitrate(4000);
+        // A cut with no reading of the link: nothing was measured, the queue
+        // only has to drain.  The level the replies last showed the link
+        // carrying still stands, so the bitrate lands on its share and not on
+        // the floor, which would pin the picture at the minimum for the whole
+        // hold and smear the next scroll.
+        qos.private_cut(1, 0.36, None);
+        assert!(
+            close(qos.ratio(), 0.19 * PRIVATE_CUT_TO_LEVEL),
+            "{}",
+            qos.ratio()
+        );
+        assert_eq!(qos.private_level, Some(0.19));
+        // A link that really has got worse is measured by the next cuts, and
+        // after two of them without a reading the floor is allowed again.
+        qos.private_cut(1, 0.36, None);
+        assert!(qos.ratio() > BR_MIN_HIGH_RESOLUTION, "{}", qos.ratio());
+        qos.private_cut(1, 0.36, None);
+        assert!(
+            close(qos.ratio(), BR_MIN_HIGH_RESOLUTION),
+            "{}",
+            qos.ratio()
+        );
     }
 
     #[test]
