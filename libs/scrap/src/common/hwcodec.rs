@@ -31,8 +31,24 @@ mod tests;
 const DEFAULT_PIXFMT: AVPixelFormat = AVPixelFormat::AV_PIX_FMT_NV12;
 pub const DEFAULT_FPS: i32 = 30;
 const DEFAULT_GOP: i32 = i32::MAX;
+// VideoToolbox's HEVC encoder and decoder lose the stream once its picture
+// order count has wrapped twice, about four thousand pictures after the last
+// key frame: the encoder drops pictures and the decoder rejects them until the
+// stream starts over. The first wrap, at two thousand and forty-eight, goes by
+// unnoticed. A key frame starts the count again, and is also the largest frame
+// a stream sends, worth a second or more of a slow link, so they are left as
+// far apart as the count allows: a minute at 60 fps.
+const VIDEOTOOLBOX_HEVC_MAX_GOP: usize = 3600;
 const DEFAULT_HW_QUALITY: Quality = Quality_Default;
 pub const ERR_HEVC_POC: i32 = HwcodecErrno::HWCODEC_ERR_HEVC_COULD_NOT_FIND_POC as i32;
+
+fn keyframe_interval(name: &str, requested: Option<usize>) -> Option<usize> {
+    let short_enough = requested.is_some_and(|gop| gop <= VIDEOTOOLBOX_HEVC_MAX_GOP);
+    match (name, short_enough) {
+        ("hevc_videotoolbox", false) => Some(VIDEOTOOLBOX_HEVC_MAX_GOP),
+        _ => requested,
+    }
+}
 
 crate::generate_call_macro!(call_yuv, false);
 
@@ -76,7 +92,8 @@ impl EncoderApi for HwRamEncoder {
                 let mut bitrate =
                     Self::bitrate(&config.name, config.width, config.height, config.quality);
                 bitrate = Self::check_bitrate_range(&config, bitrate);
-                let gop = config.keyframe_interval.unwrap_or(DEFAULT_GOP as _) as i32;
+                let gop = keyframe_interval(&config.name, config.keyframe_interval)
+                    .unwrap_or(DEFAULT_GOP as _) as i32;
                 let fps = if config.fps > 0 {
                     config.fps
                 } else {
@@ -778,4 +795,21 @@ pub fn start_check_process() {
     ONCE.call_once(|| {
         std::thread::spawn(f);
     });
+}
+
+#[cfg(test)]
+mod keyframe_interval_tests {
+    use super::{keyframe_interval, VIDEOTOOLBOX_HEVC_MAX_GOP};
+
+    #[test]
+    fn videotoolbox_hevc_starts_over_before_the_picture_order_count_wraps_twice() {
+        assert_eq!(
+            keyframe_interval("hevc_videotoolbox", None),
+            Some(VIDEOTOOLBOX_HEVC_MAX_GOP)
+        );
+        assert_eq!(keyframe_interval("hevc_videotoolbox", Some(240)), Some(240));
+        // Every other encoder keeps the interval it was given, including none.
+        assert_eq!(keyframe_interval("h264_videotoolbox", None), None);
+        assert_eq!(keyframe_interval("hevc_nvenc", None), None);
+    }
 }
