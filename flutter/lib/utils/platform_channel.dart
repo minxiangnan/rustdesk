@@ -36,10 +36,4 @@ class RdPlatformChannel {
     return _hostMethodChannel
         .invokeMethod("setWindowTheme", {"themeName": theme.name});
   }
-
-  /// Terminate .app manually.
-  Future<void> terminate() {
-    assert(isMacOS);
-    return _hostMethodChannel.invokeMethod("terminate");
-  }
 }
