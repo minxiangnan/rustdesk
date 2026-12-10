@@ -154,7 +154,7 @@ const PRIVATE_BUSY_SHARE: f32 = 0.5;
 // The stream bursts when it now sends this much more than in the clean second
 // before: the steepest rise of the queue then shows the burst and not the
 // stream, and the clean second is what says where the link is.
-const PRIVATE_BURST: f32 = 1.5;
+const PRIVATE_BURST: f32 = 1.25;
 
 fn private_session() -> bool {
     crate::common::private_server_enabled()
@@ -1127,7 +1127,7 @@ impl VideoQoS {
         // A clean second says the link carried at least what the stream sent in
         // it.  Where it congests now is above that and at most what the stream
         // sends now: between the two, nearer neither.  That is read when the
-        // bitrate has gone up since, and when the stream now sends half again
+        // bitrate has gone up since, and when the stream now sends a quarter again
         // more than it did: a burst, a key frame or the frame after the screen
         // stood still, whose one jump the steepest rise reads as a rate the
         // stream never ran at.  At the same bitrate and the same rate the
@@ -1135,20 +1135,23 @@ impl VideoQoS {
         // What the stream runs at now is the other end, when it has run long
         // enough at this bitrate to say: a step taken just before the cut is
         // asked for, not yet seen.
+        // The steepest hundred milliseconds of a scroll is one fat frame, not
+        // the rate.  Compared with the clean second it is a burst from a rise
+        // of a quarter, not of half.
+        let spike = over
+            .filter(|over| *over >= PRIVATE_MIN_OVER)
+            .map(|over| before * sent / (over * PRIVATE_LEVEL_MARGIN));
         let clean = self
             .private_clean
             .filter(|clean| clean.asked < before || before * sent > clean.sent * PRIVATE_BURST);
         let from_clean = clean.map(|clean| {
             (clean.sent * (before * sent).max(clean.sent)).sqrt() / PRIVATE_LEVEL_MARGIN
         });
-        let level_estimate = match over.filter(|over| *over >= PRIVATE_MIN_OVER) {
-            Some(over) => {
-                let estimate = before * sent / (over * PRIVATE_LEVEL_MARGIN);
-                Some(match from_clean {
-                    Some(from_clean) => estimate.max(from_clean),
-                    None => estimate,
-                })
-            }
+        let level_estimate = match spike {
+            Some(spike) => Some(match from_clean {
+                Some(from_clean) => spike.max(from_clean),
+                None => spike,
+            }),
             // Without the stream's excess over the link the replies say no more
             // than a clean second does about where the level is: the queue may
             // just have been deep.
@@ -1181,11 +1184,23 @@ impl VideoQoS {
         self.ratio = (before * factor).clamp(min, max);
         // An encoder that sends less than it is asked for keeps doing so until
         // it is asked for less than the link carries: only under the level does
-        // the cut reach the stream.
+        // the cut reach the stream.  When the clean second, not the steepest
+        // rise, is what the level rests on, the rise is a scroll's one fat
+        // frame.  Landing on that rise pins the picture at the minimum and the
+        // next scroll smears.  The bitrate lands at nine tenths of the level.
         if let Some(level) = level_estimate {
-            self.ratio = self
-                .ratio
-                .min((level * PRIVATE_CUT_TO_LEVEL).clamp(min, max));
+            let level = level.clamp(min, max);
+            let ceiling = (level * PRIVATE_CUT_TO_LEVEL).clamp(min, max);
+            // A deep reply with no measured rise still cuts by its depth, so a
+            // queue that is already long drains.  A rise the clean second stands
+            // above is one fat frame, and the bitrate stays at the level.
+            let rise_was_one_frame =
+                from_clean.is_some_and(|from_clean| spike.is_some_and(|spike| from_clean >= spike));
+            self.ratio = if rise_was_one_frame {
+                ceiling.min(before)
+            } else {
+                self.ratio.min(ceiling)
+            };
         }
         self.private_last_cut = Some(now);
         self.private_last_change = Some(now);
@@ -2071,8 +2086,11 @@ mod tests {
         );
         assert!(1.0 / (4.7 * PRIVATE_LEVEL_MARGIN) < 0.2);
         assert_eq!(qos.private_clean, None, "the cut spends the clean second");
-        let cut = (PRIVATE_LAND / 4.7).clamp(PRIVATE_CUT_FLOOR, PRIVATE_CUT_MAX);
-        assert!(close(qos.ratio(), cut), "{}", qos.ratio());
+        // The rise of 4.7 is one frame.  The bitrate lands at nine tenths of
+        // the level the clean second gives, not at that rise.
+        let landed = 0.25f32.sqrt() / PRIVATE_LEVEL_MARGIN * PRIVATE_CUT_TO_LEVEL;
+        assert!(landed > (PRIVATE_LAND / 4.7).clamp(PRIVATE_CUT_FLOOR, PRIVATE_CUT_MAX));
+        assert!(close(qos.ratio(), landed), "{}", qos.ratio());
     }
 
     #[test]
