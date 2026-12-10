@@ -174,9 +174,70 @@ const PRIVATE_BUSY_SHARE: f32 = 0.5;
 // before: the steepest rise of the queue then shows the burst and not the
 // stream, and the clean second is what says where the link is.
 const PRIVATE_BURST: f32 = 1.25;
+// The level a private session measured, kept for the next one.  A session opens
+// at the floor and only grows while the picture moves, so the first scroll of
+// every session is sent at a rate the link carried many times over.  The link
+// is the same link when the viewer comes back, so the session opens at what it
+// last carried instead.  A level older than this is not the link any more.
+const REMEMBERED_LEVEL_MAX_AGE: Duration = Duration::from_secs(60 * 60);
+const REMEMBERED_LEVEL_OPTION: &str = "private-link-level";
+// The level is written again only when it has moved by a tenth, and at most
+// once a minute: a busy picture cuts and recovers many times a minute.
+const REMEMBERED_LEVEL_MIN_WRITE: Duration = Duration::from_secs(60);
 
 fn private_session() -> bool {
     crate::common::private_server_enabled()
+}
+
+lazy_static::lazy_static! {
+    // The level the last private session measured, and when it was written.
+    // The flag says whether the config has been read for this process, so that
+    // a restart starts from what the link carried before it.
+    static ref REMEMBERED_LEVEL: Mutex<Option<(f32, Instant)>> = Mutex::new(None);
+    static ref REMEMBERED_LEVEL_READ: Mutex<bool> = Mutex::new(false);
+}
+
+fn remembered_level(now: Instant) -> Option<f32> {
+    let mut kept = REMEMBERED_LEVEL.lock().unwrap();
+    let mut read = REMEMBERED_LEVEL_READ.lock().unwrap();
+    if !*read {
+        *read = true;
+        // Tests set the level themselves and must not see the machine's link.
+        if !cfg!(test) {
+            *kept = Config::get_option(REMEMBERED_LEVEL_OPTION)
+                .split_once(' ')
+                .and_then(|(level, at)| Some((level.parse::<f32>().ok()?, at.parse::<i64>().ok()?)))
+                .filter(|(level, at)| {
+                    let age = hbb_common::get_time() - at;
+                    level.is_finite()
+                        && *level > 0.0
+                        && age >= 0
+                        && age <= REMEMBERED_LEVEL_MAX_AGE.as_millis() as i64
+                })
+                .map(|(level, _)| (level, now));
+        }
+    }
+    kept.filter(|(_, at)| now.saturating_duration_since(*at) <= REMEMBERED_LEVEL_MAX_AGE)
+        .map(|(level, _)| level)
+}
+
+fn remember_level(level: f32, now: Instant) {
+    // A test's link is not the machine's link: nothing a test measures is kept.
+    if cfg!(test) || !level.is_finite() || level <= 0.0 {
+        return;
+    }
+    let mut kept = REMEMBERED_LEVEL.lock().unwrap();
+    if kept.is_some_and(|(kept_level, at)| {
+        (kept_level - level).abs() <= kept_level * 0.1
+            && now.saturating_duration_since(at) < REMEMBERED_LEVEL_MIN_WRITE
+    }) {
+        return;
+    }
+    *kept = Some((level, now));
+    Config::set_option(
+        REMEMBERED_LEVEL_OPTION.to_owned(),
+        format!("{level} {}", hbb_common::get_time()),
+    );
 }
 
 fn default_fps(private_session: bool) -> u32 {
@@ -918,7 +979,25 @@ impl VideoQoS {
             self.ratio = self.latest_quality().ratio();
         }
         if self.private_session && opens {
-            self.ratio = self.ratio.min(PRIVATE_START_RATIO);
+            // What the viewer asked for is the ceiling the stream may grow to.
+            let max = self.ratio;
+            self.ratio = max.min(PRIVATE_START_RATIO);
+            // The link is the same link the last session measured, so the
+            // stream opens at what that session saw it carry instead of at the
+            // floor: the first scroll of a session that opens at the floor is
+            // sent at a rate the link carried many times over, and it smears.
+            // A link that has got worse since is measured by the first cut, and
+            // that cut is what moves the level the next session opens at.
+            if let Some(level) = remembered_level(self.now()) {
+                let level = level.clamp(BR_MIN_HIGH_RESOLUTION, max);
+                self.private_level = Some(level);
+                self.ratio = (level * PRIVATE_CUT_TO_LEVEL).clamp(BR_MIN_HIGH_RESOLUTION, max);
+                self.private_hold = PRIVATE_HOLD;
+                self.private_probe_after = Some(self.now() + PRIVATE_HOLD);
+                log::info!(
+                    "private qos: opening at {level:.3}, the level the link last carried"
+                );
+            }
         }
     }
 
@@ -1233,6 +1312,9 @@ impl VideoQoS {
         }
         self.private_clean = None;
         self.private_level = self.private_level.map(|level| level.clamp(min, max));
+        if let Some(level) = self.private_level {
+            remember_level(level, now);
+        }
         self.ratio = (before * factor).clamp(min, max);
         // An encoder that sends less than it is asked for keeps doing so until
         // it is asked for less than the link carries: only under the level does
@@ -1426,6 +1508,7 @@ impl VideoQoS {
                     if let Some(level) = self.private_level {
                         if carried > level {
                             self.private_level = Some(carried);
+                            remember_level(carried, now);
                         }
                     }
                 }
@@ -2028,6 +2111,59 @@ mod tests {
         }
         assert_eq!(qos.private_level, None);
         assert_eq!(qos.fps(), 60);
+    }
+
+    #[cfg(test)]
+    fn set_remembered_level(level: Option<(f32, Instant)>) {
+        *REMEMBERED_LEVEL.lock().unwrap() = level;
+        *REMEMBERED_LEVEL_READ.lock().unwrap() = true;
+    }
+
+    #[test]
+    fn private_session_opens_at_the_level_the_link_last_carried() {
+        // A session that opens at the floor sends the first scroll of the
+        // session at a rate the link carried many times over, and that scroll
+        // smears.  The link is the same link, so it opens at what it carried.
+        let mut qos = private_qos();
+        qos.users.get_mut(&1).unwrap().quality = None;
+        set_remembered_level(Some((0.8, qos.now())));
+        qos.user_image_quality(1, 50 << 8);
+        set_remembered_level(None);
+        assert_eq!(qos.private_level, Some(0.8));
+        assert!(
+            close(qos.ratio(), 0.8 * PRIVATE_CUT_TO_LEVEL),
+            "{}",
+            qos.ratio()
+        );
+        // It is the level the link was seen to carry, so the bitrate does not
+        // probe above it before the hold has passed.
+        assert_eq!(qos.private_probe_after, Some(qos.now() + PRIVATE_HOLD));
+        qos.advance_ms(1000);
+        qos.user_network_delay(1, 20);
+        qos.update_display_data("test", 60, 0);
+        assert!(
+            close(qos.ratio(), 0.8 * PRIVATE_CUT_TO_LEVEL),
+            "a busy picture stays at nine tenths of the level: {}",
+            qos.ratio()
+        );
+        // A level the picture's own ceiling does not allow is not opened at.
+        let mut qos = private_qos();
+        qos.users.get_mut(&1).unwrap().quality = None;
+        set_remembered_level(Some((1.4, qos.now())));
+        qos.user_image_quality(1, 20 << 8);
+        set_remembered_level(None);
+        assert_eq!(qos.private_level, Some(0.4));
+        assert!(close(qos.ratio(), 0.4 * PRIVATE_CUT_TO_LEVEL), "{}", qos.ratio());
+        // A level from a link that is no longer this link is not opened at.
+        if let Some(at) = Instant::now().checked_sub(REMEMBERED_LEVEL_MAX_AGE * 2) {
+            let mut qos = private_qos();
+            qos.users.get_mut(&1).unwrap().quality = None;
+            set_remembered_level(Some((0.8, at)));
+            qos.user_image_quality(1, 50 << 8);
+            set_remembered_level(None);
+            assert_eq!(qos.ratio(), PRIVATE_START_RATIO);
+            assert_eq!(qos.private_level, None);
+        }
     }
 
     // Answers the probes sent every fifty milliseconds from `at`, the path's own
