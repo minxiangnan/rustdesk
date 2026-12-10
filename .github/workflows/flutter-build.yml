@@ -1526,7 +1526,9 @@ jobs:
           for file in ./artifacts/rustdesk-*-aarch64.dmg; do
             if [ -e "$file" ]; then add macos aarch64 dmg "$file"; fi
           done
-          for file in ./artifacts/rustdesk-*-aarch64.apk; do
+          # The signing step renames the package it signs, so the master
+          # artifact is the signed one.
+          for file in ./artifacts/rustdesk-*-aarch64*.apk; do
             if [ -e "$file" ]; then add android aarch64 apk "$file"; fi
           done
           if [ ${#args[@]} -eq 0 ]; then

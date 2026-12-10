@@ -27,7 +27,11 @@ pub(crate) fn current_update_platform() -> &'static str {
     {
         "macos"
     }
-    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    #[cfg(target_os = "android")]
+    {
+        "android"
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "android")))]
     {
         std::env::consts::OS
     }
@@ -65,7 +69,11 @@ pub(crate) fn current_update_format(update_msi: bool) -> &'static str {
     {
         "dmg"
     }
-    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    #[cfg(target_os = "android")]
+    {
+        "apk"
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "android")))]
     {
         "unknown"
     }

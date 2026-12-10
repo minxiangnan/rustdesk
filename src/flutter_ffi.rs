@@ -2811,14 +2811,14 @@ pub fn main_get_common(key: String) -> String {
                 }
             }
         } else if let Some(release_page_url) = key.strip_prefix("verified-download-url-") {
-            #[cfg(any(target_os = "windows", target_os = "macos"))]
+            #[cfg(any(target_os = "windows", target_os = "macos", target_os = "android"))]
             {
                 return match verified_update_artifact_for_release_page_url(release_page_url) {
                     Ok(artifact) => artifact.url,
                     Err(e) => format!("error:{}", e),
                 };
             }
-            #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+            #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "android")))]
             {
                 "error:unsupported".to_owned()
             }
@@ -2847,7 +2847,7 @@ pub fn main_get_common_sync(key: String) -> SyncReturn<String> {
     SyncReturn(main_get_common(key))
 }
 
-#[cfg(any(target_os = "windows", target_os = "macos"))]
+#[cfg(any(target_os = "windows", target_os = "macos", target_os = "android"))]
 fn push_update_me_error(error: String) {
     let data = HashMap::from([("name", "update-me".to_owned()), ("error", error)]);
     let _res = flutter::push_global_event(
@@ -2856,13 +2856,15 @@ fn push_update_me_error(error: String) {
     );
 }
 
-#[cfg(any(target_os = "windows", target_os = "macos"))]
+#[cfg(any(target_os = "windows", target_os = "macos", target_os = "android"))]
 fn verified_update_artifact_for_release_page_url(
     release_page_url: &str,
 ) -> ResultType<crate::update_metadata::VerifiedUpdateArtifact> {
     #[cfg(target_os = "windows")]
     let update_msi = crate::platform::windows::is_msi_installed()? && !crate::is_custom_client();
     #[cfg(target_os = "macos")]
+    let update_msi = false;
+    #[cfg(target_os = "android")]
     let update_msi = false;
     let query = crate::updater::current_update_artifact_query(update_msi);
     crate::updater::verified_update_artifact_for_release_page_url(release_page_url, query)
@@ -2901,7 +2903,7 @@ pub fn main_set_common(_key: String, _value: String) {
             );
         });
     }
-    #[cfg(any(target_os = "windows", target_os = "macos"))]
+    #[cfg(any(target_os = "windows", target_os = "macos", target_os = "android"))]
     {
         use crate::updater::get_update_download_file_from_url;
         if _key == "download-new-version" {
@@ -2982,6 +2984,21 @@ pub fn main_set_common(_key: String, _value: String) {
                 &artifact.sha256,
                 Some(artifact.size),
             );
+            // Android installs through its own package installer, and an app
+            // cannot start that itself: the UI is handed the verified file and
+            // asks the installer for it.
+            #[cfg(target_os = "android")]
+            let update_res: hbb_common::ResultType<()> = {
+                let data = HashMap::from([
+                    ("name", "update-me".to_owned()),
+                    ("path", new_version_file_str.to_owned()),
+                ]);
+                let _res = flutter::push_global_event(
+                    flutter::APP_TYPE_MAIN,
+                    serde_json::ser::to_string(&data).unwrap_or("".to_owned()),
+                );
+                Ok(())
+            };
             if update_res.is_err() {
                 crate::updater::remove_update_file(&new_version_file);
             }

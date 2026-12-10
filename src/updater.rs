@@ -202,6 +202,13 @@ fn check_update(manually: bool) -> ResultType<()> {
     }
     do_check_software_update()?;
 
+    // An Android app cannot install itself: the package installer has to be
+    // started from the UI, which the update url just found is enough for.
+    #[cfg(target_os = "android")]
+    {
+        return Ok(());
+    }
+
     let update_url = crate::common::SOFTWARE_UPDATE_URL.lock().unwrap().clone();
     if update_url.is_empty() {
         log::debug!("No update available.");

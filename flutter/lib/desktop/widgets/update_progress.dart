@@ -15,6 +15,16 @@ Future<void> _handleUpdateMe(
   platformFFI.unregisterEventHandler(_eventKeyUpdateMe, _eventKeyUpdateMe);
   if (evt.containsKey('error')) {
     _showUpdateError(releasePageUrl, evt['error'] as String);
+    return;
+  }
+  // Android installs through its own package installer, which the app cannot
+  // start itself: it is handed the file the update was verified into.
+  if (isAndroid && evt['path'] is String) {
+    final started = await gFFI.invokeMethod('install_apk', evt['path']);
+    if (started != true) {
+      _showUpdateError(
+          releasePageUrl, 'Failed to start the package installer');
+    }
   }
 }
 
