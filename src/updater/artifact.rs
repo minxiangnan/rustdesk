@@ -198,7 +198,21 @@ pub fn get_update_download_file_from_url(url: &str) -> Option<PathBuf> {
         return None;
     }
 
-    Some(std::env::temp_dir().join(filename))
+    Some(update_download_dir().join(filename))
+}
+
+// Where a downloaded update is written.  Android's temporary directory is not
+// a place the app can hand to the package installer from, so the file goes
+// where the app keeps its own files instead.
+fn update_download_dir() -> PathBuf {
+    #[cfg(target_os = "android")]
+    {
+        let home = hbb_common::config::Config::get_home();
+        if !home.as_os_str().is_empty() {
+            return home;
+        }
+    }
+    std::env::temp_dir()
 }
 
 fn is_plain_update_filename(filename: &str) -> bool {

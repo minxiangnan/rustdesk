@@ -1,7 +1,14 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- The update is downloaded into the app's own cache directory. -->
+<!-- The update is downloaded into the app's own storage, and the package
+     installer is handed a content URI for that one file. -->
 <paths>
     <cache-path
-        name="update"
+        name="cache"
+        path="." />
+    <files-path
+        name="files"
+        path="." />
+    <external-files-path
+        name="external"
         path="." />
 </paths>
