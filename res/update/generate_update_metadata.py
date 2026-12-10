@@ -25,7 +25,10 @@ APP_NAME = "rustdesk"
 SCHEMA_VERSION = 1
 SIGNATURE_ALGORITHM = "ed25519"
 SIGNATURE_CONTEXT = b"RustDesk update metadata v1\n"
-KEY_ID = "2026-ed25519-main"
+KEY_ID_ENV = "RUSTDESK_UPDATE_ED25519_KEY_ID"
+KEY_ID = os.environ.get(KEY_ID_ENV) or "2026-ed25519-main"
+if not re.fullmatch(r"[A-Za-z0-9._-]+", KEY_ID):
+    raise SystemExit(f"invalid key id in {KEY_ID_ENV}: {KEY_ID}")
 SEED_ENV = "RUSTDESK_UPDATE_ED25519_SEED"
 PUBLIC_KEY_ENV = "RUSTDESK_UPDATE_ED25519_PUBLIC_KEY"
 

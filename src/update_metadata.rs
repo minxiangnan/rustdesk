@@ -36,6 +36,24 @@ const TRUSTED_UPDATE_KEYS: &[TrustedUpdateKey] = &[TrustedUpdateKey {
     ],
 }];
 
+// The private build updates from its own repository, signed with its own key.
+const PRIVATE_UPDATE_KEYS: &[TrustedUpdateKey] = &[TrustedUpdateKey {
+    key_id: "2026-ed25519-private",
+    algorithm: SIGNATURE_ALGORITHM,
+    public_key: [
+        121, 145, 171, 115, 11, 175, 192, 226, 231, 108, 59, 216, 248, 79, 27, 255, 174, 43, 114,
+        231, 73, 212, 228, 95, 92, 75, 73, 119, 168, 126, 39, 23,
+    ],
+}];
+
+pub(crate) fn trusted_update_keys() -> &'static [TrustedUpdateKey] {
+    if crate::common::private_server_enabled() {
+        PRIVATE_UPDATE_KEYS
+    } else {
+        TRUSTED_UPDATE_KEYS
+    }
+}
+
 #[derive(Deserialize)]
 struct UpdateMetadata {
     schema_version: u32,
@@ -164,7 +182,7 @@ pub(crate) fn verify_update_metadata(
             requirements: metadata_requirements,
             expected_package_id: PUBLIC_UPDATE_PACKAGE_ID,
             artifact_url_policy,
-            trusted_keys: TRUSTED_UPDATE_KEYS,
+            trusted_keys: trusted_update_keys(),
         },
     )
 }

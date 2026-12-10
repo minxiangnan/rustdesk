@@ -1083,6 +1083,16 @@ pub fn check_software_update() {
     }
 }
 
+/// The GitHub repository the update check reads and the update artifacts come
+/// from.  The private build updates from its own repository.
+pub(crate) fn update_repository() -> (&'static str, &'static str) {
+    if private_server_enabled() {
+        ("minxiangnan", "rustdesk")
+    } else {
+        ("rustdesk", "rustdesk")
+    }
+}
+
 pub(crate) fn release_id_from_update_url(update_url: &str) -> ResultType<String> {
     let url = url::Url::parse(update_url)?;
     if url.scheme() != "https" || url.host_str() != Some("github.com") {
@@ -1112,9 +1122,18 @@ pub(crate) fn release_id_from_update_url(update_url: &str) -> ResultType<String>
         bail!("Update URL has no path: {}", update_url);
     };
     let segments = segments.collect::<Vec<_>>();
+    let (owner, repo) = update_repository();
     let release_id = match segments.as_slice() {
-        ["rustdesk", "rustdesk", "releases", "tag", release_id] => *release_id,
-        ["rustdesk", "rustdesk", "releases", "tag", release_id, ""] => *release_id,
+        [path_owner, path_repo, "releases", "tag", release_id]
+            if *path_owner == owner && *path_repo == repo =>
+        {
+            *release_id
+        }
+        [path_owner, path_repo, "releases", "tag", release_id, ""]
+            if *path_owner == owner && *path_repo == repo =>
+        {
+            *release_id
+        }
         _ => bail!(
             "Update URL is not a RustDesk release tag URL: {}",
             update_url
@@ -1144,7 +1163,13 @@ pub(crate) fn url_has_explicit_port(raw_url: &str) -> bool {
 }
 
 pub(crate) fn display_version_from_release_id(release_id: &str) -> ResultType<String> {
-    let display_version = release_id.strip_prefix('v').unwrap_or(release_id);
+    let release_id = release_id.strip_prefix('v').unwrap_or(release_id);
+    // A build number after the release version tells builds of one release
+    // apart: 1.5.3-12 is the twelfth build of 1.5.3.
+    let (display_version, build) = match release_id.split_once('-') {
+        Some((display_version, build)) => (display_version, Some(build)),
+        None => (release_id, None),
+    };
     let segments = display_version.split('.').collect::<Vec<_>>();
     if segments.len() != 3
         || segments.iter().any(|segment| {
@@ -1158,7 +1183,18 @@ pub(crate) fn display_version_from_release_id(release_id: &str) -> ResultType<St
     if get_version_number(display_version) <= 0 {
         bail!("Release id has invalid display version: {}", release_id);
     }
-    Ok(display_version.to_owned())
+    match build {
+        None => Ok(display_version.to_owned()),
+        Some(build) => {
+            if build.is_empty()
+                || !build.chars().all(|c| c.is_ascii_digit())
+                || build.parse::<u32>().is_err()
+            {
+                bail!("Release id has invalid build number: {}", release_id);
+            }
+            Ok(format!("{display_version}-{build}"))
+        }
+    }
 }
 
 fn clear_software_update_url() {
@@ -1168,7 +1204,10 @@ fn clear_software_update_url() {
 
 fn process_software_update_check_response(bytes: Bytes) -> ResultType<()> {
     let resp: hbb_common::VersionCheckResponse = serde_json::from_slice(&bytes)?;
-    let response_url = resp.url;
+    apply_software_update_url(resp.url)
+}
+
+fn apply_software_update_url(response_url: String) -> ResultType<()> {
     let release_id = release_id_from_update_url(&response_url)?;
     let latest_release_version = display_version_from_release_id(&release_id)?;
 
@@ -1194,8 +1233,7 @@ fn process_software_update_check_response(bytes: Bytes) -> ResultType<()> {
 #[tokio::main(flavor = "current_thread")]
 pub async fn do_check_software_update() -> hbb_common::ResultType<()> {
     if private_server_enabled() {
-        clear_software_update_url();
-        return Ok(());
+        return check_private_software_update().await;
     }
     let (request, url) =
         hbb_common::version_check_request(hbb_common::VER_TYPE_RUSTDESK_CLIENT.to_string());
@@ -1236,6 +1274,51 @@ pub async fn do_check_software_update() -> hbb_common::ResultType<()> {
         Err(err) => Err(err),
     };
     let result = response_bytes.and_then(process_software_update_check_response);
+    if result.is_err() {
+        clear_software_update_url();
+    }
+    result
+}
+
+// The private build has no update API of its own: the latest release of its
+// own GitHub repository is the update.
+async fn check_private_software_update() -> ResultType<()> {
+    let (owner, repo) = update_repository();
+    let url = format!("https://api.github.com/repos/{owner}/{repo}/releases/latest");
+    let proxy_conf = Config::get_socks();
+    let tls_url = get_url_for_tls(&url, &proxy_conf);
+    let tls_type = get_cached_tls_type(tls_url).unwrap_or(TlsType::Rustls);
+    let client = create_http_client_async(tls_type, false);
+    let result: ResultType<Bytes> = match client
+        .get(&url)
+        .header("Accept", "application/vnd.github+json")
+        .header("User-Agent", "RustDesk")
+        .send()
+        .await
+    {
+        Ok(response) if response.status().is_success() => {
+            response.bytes().await.map_err(|err| err.into())
+        }
+        Ok(response) => Err(anyhow!(
+            "Software update check failed with HTTP status: {}",
+            response.status()
+        )),
+        Err(err) => Err(err.into()),
+    };
+    let result = result.and_then(|bytes| {
+        let release: serde_json::Value = serde_json::from_slice(&bytes)?;
+        let tag_name = release
+            .get("tag_name")
+            .and_then(|tag_name| tag_name.as_str())
+            .unwrap_or_default()
+            .to_owned();
+        if tag_name.is_empty() {
+            bail!("Latest release has no tag name");
+        }
+        apply_software_update_url(format!(
+            "https://github.com/{owner}/{repo}/releases/tag/{tag_name}"
+        ))
+    });
     if result.is_err() {
         clear_software_update_url();
     }
@@ -2585,13 +2668,15 @@ pub fn load_custom_client() {
     Config::set_socks(None);
     config::OVERWRITE_SETTINGS.write().unwrap().extend([
         ("api-server".into(), PRIVATE_API_SERVER.into()),
-        (keys::OPTION_ALLOW_AUTO_UPDATE.into(), "N".into()),
+        // The private build updates from its own signed GitHub release, so the
+        // managed client installs them like any other client does.
+        (keys::OPTION_ALLOW_AUTO_UPDATE.into(), "Y".into()),
         (keys::OPTION_ALLOW_WEBSOCKET.into(), "N".into()),
     ]);
     config::OVERWRITE_LOCAL_SETTINGS
         .write()
         .unwrap()
-        .insert(keys::OPTION_ENABLE_CHECK_UPDATE.into(), "N".into());
+        .insert(keys::OPTION_ENABLE_CHECK_UPDATE.into(), "Y".into());
     #[cfg(windows)]
     config::DEFAULT_LOCAL_SETTINGS
         .write()
@@ -3241,6 +3326,21 @@ mod tests {
             release_id_from_update_url(&format!("{update_url}/")).unwrap(),
             "v1.4.6"
         );
+    }
+
+    #[test]
+    fn parses_a_release_build_number() {
+        assert_eq!(
+            display_version_from_release_id("v1.4.6-12").unwrap(),
+            "1.4.6-12"
+        );
+        assert!(get_version_number("1.4.6-12") > get_version_number("1.4.6"));
+        for release_id in ["v1.4.6-", "v1.4.6-1a", "v1.4.6-1.2", "v1.4.6-99999999999999999999"] {
+            assert!(
+                display_version_from_release_id(release_id).is_err(),
+                "accepted {release_id:?}"
+            );
+        }
     }
 
     #[test]

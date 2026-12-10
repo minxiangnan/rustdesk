@@ -65,7 +65,7 @@ pub(crate) fn verify_offline_update_metadata(
         signature_bytes,
         OfflineVerificationOptions {
             requirements,
-            trusted_keys: super::TRUSTED_UPDATE_KEYS,
+            trusted_keys: super::trusted_update_keys(),
         },
     )
 }
