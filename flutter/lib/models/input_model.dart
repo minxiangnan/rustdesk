@@ -463,14 +463,17 @@ class InputModel {
   Offset lastMousePos = Offset.zero;
   int _lastWheelTsUs = 0;
 
-  // Wheel acceleration thresholds.
-  static const int _wheelAccelFastThresholdUs = 40000; // 40ms
-  static const int _wheelAccelMediumThresholdUs = 80000; // 80ms
-  static const double _wheelBurstVelocityThreshold =
-      0.002; // delta units per microsecond
-  // Wheel burst acceleration (empirical tuning).
-  // Applies only to fast, non-smooth bursts to preserve single-step scrolling.
-  // Flutter uses microseconds for dt, so velocity is in delta/us.
+  // Smooth wheel deltas still waiting to become a remote step.
+  double _wheelAccumX = 0.0;
+  double _wheelAccumY = 0.0;
+
+  // A trackpad and a fast wheel send a stream of deltas smaller than one
+  // notch.  One remote step for each of them scrolls several times as far as
+  // the local gesture, so they are accumulated and a step is sent once a whole
+  // notch has been reached.
+  static const double _wheelSmoothPixelsPerStep = 1.0;
+  static const int _wheelMaxStepsPerEvent = 8;
+  static const int _wheelResetUs = 200000; // 200 ms
 
   // Relative mouse mode (for games/3D apps).
   final relativeMouseMode = false.obs;
@@ -1459,6 +1462,8 @@ class InputModel {
     _pointerMovedAfterEnter = false;
     _pointerInsideImage = enter;
     _lastWheelTsUs = 0;
+    _wheelAccumX = 0.0;
+    _wheelAccumY = 0.0;
 
     // Track active model for side button events (Linux).
     if (enter) {
@@ -2048,50 +2053,52 @@ class InputModel {
   void onPointerSignalImage(PointerSignalEvent e) {
     if (isViewOnly) return;
     if (isViewCamera) return;
-    if (e is PointerScrollEvent) {
-      final rawDx = e.scrollDelta.dx;
-      final rawDy = e.scrollDelta.dy;
-      final dominantDelta = rawDx.abs() > rawDy.abs() ? rawDx.abs() : rawDy.abs();
-      final isSmooth = dominantDelta < 1;
-      final nowUs = DateTime.now().microsecondsSinceEpoch;
-      final dtUs = _lastWheelTsUs == 0 ? 0 : nowUs - _lastWheelTsUs;
-      _lastWheelTsUs = nowUs;
-      int accel = 1;
-      if (!isSmooth &&
-          dtUs > 0 &&
-          dtUs <= _wheelAccelMediumThresholdUs &&
-          (isWindows || isLinux) &&
-          peerPlatform == kPeerPlatformMacOS) {
-        final velocity = dominantDelta / dtUs;
-        if (velocity >= _wheelBurstVelocityThreshold) {
-          if (dtUs < _wheelAccelFastThresholdUs) {
-            accel = 3;
-          } else {
-            accel = 2;
-          }
-        }
-      }
-      var dx = rawDx.toInt();
-      var dy = rawDy.toInt();
-      if (rawDx.abs() > rawDy.abs()) {
-        dy = 0;
-      } else {
-        dx = 0;
-      }
-      if (dx > 0) {
-        dx = -accel;
-      } else if (dx < 0) {
-        dx = accel;
-      }
-      if (dy > 0) {
-        dy = -accel;
-      } else if (dy < 0) {
-        dy = accel;
-      }
-      bind.sessionSendMouse(
-          sessionId: sessionId,
-          msg: '{"type": "wheel", "x": "$dx", "y": "$dy"}');
+    if (e is! PointerScrollEvent) return;
+    final rawDx = e.scrollDelta.dx;
+    final rawDy = e.scrollDelta.dy;
+    if (rawDx == 0 && rawDy == 0) return;
+    final horizontal = rawDx.abs() > rawDy.abs();
+    final dominant = horizontal ? rawDx : rawDy;
+    final nowUs = DateTime.now().microsecondsSinceEpoch;
+    if (_lastWheelTsUs != 0 && nowUs - _lastWheelTsUs > _wheelResetUs) {
+      _wheelAccumX = 0.0;
+      _wheelAccumY = 0.0;
     }
+    _lastWheelTsUs = nowUs;
+    int steps;
+    if (dominant.abs() >= 1) {
+      // A whole notch: one step, and nothing left over from a stream of
+      // smaller ones.
+      steps = 1;
+      _wheelAccumX = 0.0;
+      _wheelAccumY = 0.0;
+    } else {
+      if (horizontal) {
+        if (_wheelAccumX * dominant < 0) _wheelAccumX = 0.0;
+        _wheelAccumX += dominant;
+        _wheelAccumY = 0.0;
+      } else {
+        if (_wheelAccumY * dominant < 0) _wheelAccumY = 0.0;
+        _wheelAccumY += dominant;
+        _wheelAccumX = 0.0;
+      }
+      final accumulated = horizontal ? _wheelAccumX : _wheelAccumY;
+      steps = min((accumulated.abs() / _wheelSmoothPixelsPerStep).floor(),
+          _wheelMaxStepsPerEvent);
+      if (steps == 0) return;
+      final consumed = steps * _wheelSmoothPixelsPerStep * accumulated.sign;
+      if (horizontal) {
+        _wheelAccumX -= consumed;
+      } else {
+        _wheelAccumY -= consumed;
+      }
+    }
+    // A positive local delta scrolls down, which the peer takes as a negative
+    // step.
+    final value = -(dominant > 0 ? steps : -steps);
+    bind.sessionSendMouse(
+        sessionId: sessionId,
+        msg: '{"type": "wheel", "x": "${horizontal ? value : 0}", "y": "${horizontal ? 0 : value}"}');
   }
 
   void refreshMousePos() => handleMouse({
