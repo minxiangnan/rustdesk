@@ -61,7 +61,7 @@ fn a_single_stall_does_not_cut_bitrate() {
     let ratio = qos.ratio();
     qos.user_delay_response_elapsed(1, 2500);
     qos.advance_ms(1000);
-    qos.update_display_data("test", 30);
+    qos.update_display_data("test", 30, 0);
     assert_eq!(qos.ratio(), ratio, "the timeout tick alone");
     qos.user_network_delay(1, 2600);
     assert_eq!(qos.ratio(), ratio, "the late reply alone");
@@ -74,11 +74,11 @@ fn a_stall_beyond_three_seconds_cuts_bitrate() {
     let mut qos = abr_session();
     let ratio = qos.ratio();
     qos.user_delay_response_elapsed(1, 2001);
-    qos.update_display_data("test", 30);
+    qos.update_display_data("test", 30, 0);
     assert_eq!(qos.ratio(), ratio);
     qos.advance_ms(1000);
     qos.user_delay_response_elapsed(1, 3001);
-    qos.update_display_data("test", 30);
+    qos.update_display_data("test", 30, 0);
     assert!(qos.ratio() < ratio, "still out at the next tick");
 }
 

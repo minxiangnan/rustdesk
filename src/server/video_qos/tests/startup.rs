@@ -14,7 +14,7 @@ fn reply(qos: &mut VideoQoS, delay: u32) {
     qos.user_network_delay(1, delay);
     let ratio = qos.ratio();
     qos.store_bitrate((6000.0 * ratio) as u32);
-    qos.update_display_data("startup", qos.fps() as usize);
+    qos.update_display_data("startup", qos.fps() as usize, 0);
     qos.advance_ms(1000);
 }
 

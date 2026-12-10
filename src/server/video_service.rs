@@ -837,7 +837,7 @@ fn run(vs: VideoService) -> ResultType<()> {
         capture_width,
         capture_height,
     );
-    let (mut second_instant, mut send_counter) = (Instant::now(), 0);
+    let (mut second_instant, mut send_counter, mut sent_bytes) = (Instant::now(), 0, 0);
     let mut frame_pacer = FramePacer::new(spf);
 
     while sp.ok() {
@@ -849,9 +849,11 @@ fn run(vs: VideoService) -> ResultType<()> {
             &mut spf,
             client_record,
             &mut send_counter,
+            &mut sent_bytes,
             &mut second_instant,
             &sp.name(),
         )?;
+        sent_bytes += static_refresh.take_sent_bytes();
         // On macOS, a refresh here would destroy a hardware encoder that has been fed a frame but
         // not yet produced its first packet, restarting the warm-up forever. Defer until it has;
         // one that never does is still switched away from once it has stayed silent past
@@ -978,6 +980,7 @@ fn run(vs: VideoService) -> ResultType<()> {
                         capture_width,
                         capture_height,
                     )?;
+                    sent_bytes += result.sent_bytes;
                     static_refresh.on_frame_encoded(&result);
                     frame_controller.set_send(now, result.send_conn_ids);
                     send_counter += 1;
@@ -1031,7 +1034,7 @@ fn run(vs: VideoService) -> ResultType<()> {
                     // yun.len() > 0 means the frame is not texture.
                     if repeat_encode_counter < repeat_encode_max {
                         repeat_encode_counter += 1;
-                        let send_conn_ids = handle_one_frame(
+                        let result = handle_one_frame(
                             display_idx,
                             &sp,
                             EncodeInput::YUV(&yuv),
@@ -1044,8 +1047,9 @@ fn run(vs: VideoService) -> ResultType<()> {
                             &mut encoder_last_output,
                             capture_width,
                             capture_height,
-                        )?
-                        .send_conn_ids;
+                        )?;
+                        let send_conn_ids = result.send_conn_ids;
+                        sent_bytes += result.sent_bytes;
                         static_refresh.on_encoded(!send_conn_ids.is_empty());
                         frame_controller.set_send(now, send_conn_ids);
                         send_counter += 1;
@@ -1399,6 +1403,7 @@ fn handle_one_frame(
     })?;
 
     let mut send_conn_ids: HashSet<i32> = Default::default();
+    let mut sent_bytes = 0;
     let mut vpx_no_output = false;
     let first = *first_frame;
     *first_frame = false;
@@ -1408,6 +1413,7 @@ fn handle_one_frame(
             *encoder_warmed_up = true;
             *encoder_last_output = Instant::now();
             vf.display = display as _;
+            sent_bytes = encoded_bytes(&vf);
             let mut msg = Message::new();
             msg.set_video_frame(vf);
             recorder
@@ -1455,8 +1461,23 @@ fn handle_one_frame(
     }
     Ok(static_refresh::FrameEncodeResult {
         send_conn_ids,
+        sent_bytes,
         vpx_no_output,
     })
+}
+
+fn encoded_bytes(frame: &base::message_proto::VideoFrame) -> usize {
+    [
+        frame.h264s(),
+        frame.h265s(),
+        frame.vp8s(),
+        frame.vp9s(),
+        frame.av1s(),
+    ]
+    .iter()
+    .flat_map(|frames| frames.frames.iter())
+    .map(|frame| frame.data.len())
+    .sum()
 }
 
 // Only VideoToolbox has been seen to need this; other platforms count as before.
@@ -1581,6 +1602,7 @@ fn check_qos(
     spf: &mut Duration,
     client_record: bool,
     send_counter: &mut usize,
+    sent_bytes: &mut usize,
     second_instant: &mut Instant,
     name: &str,
 ) -> ResultType<()> {
@@ -1622,14 +1644,16 @@ fn check_qos(
     if second_instant.elapsed() > Duration::from_secs(1) {
         *second_instant = Instant::now();
         log::debug!(
-            "video service {name}: encoded {} frame(s) in the last second, capture fps {}, target bitrate {} kbps, hardware encoder {}",
+            "video service {name}: encoded {} frame(s) in the last second, capture fps {}, sent {} bytes, target bitrate {} kbps, hardware encoder {}",
             *send_counter,
             video_qos.fps(),
+            *sent_bytes,
             video_qos.bitrate(),
             encoder.is_hardware()
         );
-        video_qos.update_display_data(&name, *send_counter);
+        video_qos.update_display_data(&name, *send_counter, *sent_bytes);
         *send_counter = 0;
+        *sent_bytes = 0;
     }
     drop(video_qos);
     Ok(())

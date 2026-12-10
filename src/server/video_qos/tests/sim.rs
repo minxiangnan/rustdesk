@@ -26,6 +26,7 @@
 //!
 //! The CI run uses seeds 1 to 20.  Scenario
 //! parameters are educated guesses until a recorded `qos_trace` calibrates them.
+use super::super::PRIVATE_FPS;
 use super::*;
 
 /// xorshift64* generator, so the tests need no external crate and stay reproducible.
@@ -188,6 +189,10 @@ pub enum EncoderModel {
     /// bytes.  Actual hardware behaviour is backend dependent (Android's MediaCodec
     /// path runs VBR).
     FixedRate,
+    /// An encoder that sends the lesser of what it is asked for and what the
+    /// picture needs: VideoToolbox, whose asked bitrate is a hint and whose data
+    /// rate limit is the ceiling.
+    Demand(f64),
 }
 
 #[derive(Clone)]
@@ -237,6 +242,9 @@ impl Encoder {
             (Content::Video, EncoderModel::Cbr) => bitrate_kbps * 1000.0 / produce_rate,
             (Content::Video, EncoderModel::FixedRate) => {
                 bitrate_kbps * 1000.0 / ENCODER_CONFIGURED_FPS
+            }
+            (Content::Video, EncoderModel::Demand(demand_kbps)) => {
+                bitrate_kbps.min(demand_kbps) * 1000.0 / produce_rate
             }
         };
         // Mean one: the spread must not change the offered load.
@@ -440,7 +448,7 @@ pub fn run(sc: &Scenario) -> Report {
             }
             qos.user_delay_response_elapsed(1, (now - probe_sent.unwrap()) as u128);
             if sc.abr {
-                qos.update_display_data("sim", encoded_this_second);
+                qos.update_display_data("sim", encoded_this_second, 0);
             }
             encoded_this_second = 0;
         }
@@ -842,6 +850,334 @@ pub fn bound_violations(s: &Summary) -> Vec<&'static str> {
         check(s.below_half_p90 <= 15.0, "below half the limit over 15%");
     }
     v
+}
+
+/// What a private session does on a link that drops under its bitrate and comes
+/// back: the queue it shows and how long each phase takes.
+#[derive(Debug, Clone)]
+pub struct PrivateReport {
+    pub seed: u64,
+    pub min_fps: u32,
+    /// The worst queue from the capacity drop until it first comes under 100 ms.
+    pub peak_queue_ms: u32,
+    /// From the capacity drop until the queue first comes under 100 ms.
+    pub settle_ms: Option<u32>,
+    /// Worst queue from two seconds after that until the capacity returns.
+    pub worst_settled_queue_ms: u32,
+    /// 95th percentile of the queue over the same span.
+    pub p95_settled_queue_ms: u32,
+    /// From the capacity's return until the ratio is back at 90 percent of what
+    /// it was just before the capacity dropped.
+    pub refill_ms: Option<u32>,
+    /// Cuts from two seconds after the queue first settled until the capacity
+    /// returns: the level should have been found by then.
+    pub settled_cuts: usize,
+    pub trace: Vec<(u32, u32, f32)>, // (time_ms, queue_ms, ratio)
+}
+
+/// A private session watching a screen that changes every frame, on 20 Mbps for
+/// ten seconds, 2 Mbps for thirty, then 20 Mbps again.  The viewer's quality is
+/// 6 Mbps, and the session sends a probe every fifty milliseconds, up to sixty
+/// unanswered, as `Connection` does.
+pub fn run_private(seed: u64) -> PrivateReport {
+    run_private_demand(seed, f64::INFINITY)
+}
+
+/// `run_private` with an encoder that never sends more than `demand_kbps`.
+pub fn run_private_demand(seed: u64, demand_kbps: f64) -> PrivateReport {
+    use super::super::{VideoQoS, PRIVATE_FPS};
+    const START_KBPS: f64 = 20_000.0;
+    const LOW_KBPS: f64 = 2_000.0;
+    const DROP_MS: u32 = 10_000;
+    const RESTORE_MS: u32 = 40_000;
+    const TOTAL_MS: u32 = 90_000;
+    const PROBE_PERIOD_MS: u32 = 50;
+    const PROBES_OUT_MAX: usize = 60;
+    const BASE_ROUND_TRIP_MS: f64 = 15.0;
+
+    let mut probe_rng = Rng::new(seed ^ 0x5052_4F42_45);
+    let mut encoder = Encoder {
+        model: EncoderModel::Demand(demand_kbps),
+        content: Content::Video,
+        rng: Rng::new(seed ^ 0x454E_434F_4445),
+        next_scene_ms: SCENE_INTERVAL_MS,
+        debt_bits: 0.0,
+    };
+    let wobble_rng = &mut Rng::new(seed);
+    let ticks = (TOTAL_MS / TICK_MS) as usize;
+    // A slow wander of the capacity, as a fraction of its nominal value.
+    let capacity_kbps: Vec<f64> = (0..ticks)
+        .scan(0.0_f64, |wobble, tick| {
+            if tick % 100 == 0 {
+                *wobble = (*wobble + wobble_rng.normal() * 0.03).clamp(-0.05, 0.05);
+            }
+            let nominal = match tick as u32 * TICK_MS {
+                t if t < DROP_MS => START_KBPS,
+                t if t < RESTORE_MS => LOW_KBPS,
+                _ => START_KBPS,
+            };
+            Some(nominal * (1.0 + *wobble))
+        })
+        .collect();
+    let probe_jitter_ms: Vec<f64> = (0..=TOTAL_MS / 1000)
+        .map(|_| probe_rng.log_normal(3.0, 0.5))
+        .collect();
+
+    let mut qos = VideoQoS {
+        private_session: true,
+        fps: PRIVATE_FPS,
+        ..super::smoke::session(PRIVATE_FPS, Quality::Custom(1.0))
+    };
+    qos.abr_config = true;
+    qos.new_display("sim".to_owned());
+    qos.set_support_changing_quality("sim", true);
+    qos.user_image_quality(1, 50 << 8);
+
+    // Video and probes leave in one queue, in the order they were put in it.
+    let mut queue: VecDeque<Packet> = VecDeque::new();
+    let mut queued_bits = 0.0_f64;
+    let mut encode_phase = 0.0_f64;
+    let mut encoded_this_second = 0_usize;
+    let mut sent_bits_this_second = 0_f64;
+    let mut probes_out: Vec<u32> = Vec::new();
+    let mut replies: Vec<(u32, u32)> = Vec::new(); // (answered at, probe sent at)
+
+    let mut min_fps = u32::MAX;
+    let mut trace = Vec::new();
+    let mut peak_queue_ms = 0;
+    let mut settled_from = None;
+    let mut settled_queue: Vec<u32> = Vec::new();
+    let mut refill_ms = None;
+    let mut settled_cuts = 0;
+    let mut ratio_before_drop = 0.0;
+    let mut last_ratio = qos.ratio();
+
+    for tick in 0..ticks {
+        let now = tick as u32 * TICK_MS;
+        qos.advance_ms(TICK_MS as u64);
+        let capacity_kbps = capacity_kbps[tick];
+
+        let fps = qos.fps();
+        min_fps = min_fps.min(fps);
+        let bitrate_kbps = BASE_KBPS * qos.ratio() as f64;
+        qos.store_bitrate(bitrate_kbps as u32);
+        encode_phase += fps as f64 * TICK_MS as f64 / 1000.0;
+        while encode_phase >= 1.0 {
+            encode_phase -= 1.0;
+            encoded_this_second += 1;
+            let bits = encoder.frame_bits(now, bitrate_kbps, fps as f64);
+            sent_bits_this_second += bits;
+            queue.push_back(Packet {
+                bits,
+                enqueued_ms: now,
+                probe_sent_ms: None,
+            });
+            queued_bits += bits;
+        }
+
+        let mut budget = capacity_kbps * TICK_MS as f64;
+        while budget > 0.0 {
+            let Some(head) = queue.front_mut() else { break };
+            if let Some(sent) = head.probe_sent_ms {
+                // A probe weighs nothing: once it reaches the head of the queue,
+                // only the path's own round trip is left of its delay.
+                let round_trip = BASE_ROUND_TRIP_MS + probe_jitter_ms[(sent / 1000) as usize];
+                replies.push((now + round_trip as u32, sent));
+                queue.pop_front();
+                continue;
+            }
+            let take = budget.min(head.bits);
+            head.bits -= take;
+            queued_bits -= take;
+            budget -= take;
+            if head.bits <= 1e-9 {
+                queue.pop_front();
+            }
+        }
+
+        replies.sort_by_key(|r| r.0);
+        while replies.first().is_some_and(|r| r.0 <= now) {
+            let (_, sent) = replies.remove(0);
+            if let Some(position) = probes_out.iter().position(|at| *at == sent) {
+                probes_out.remove(position);
+            }
+            qos.user_network_delay(1, now - sent);
+        }
+
+        if now % PROBE_PERIOD_MS == 0 {
+            if probes_out.len() < PROBES_OUT_MAX {
+                probes_out.push(now);
+                queue.push_back(Packet {
+                    bits: 0.0,
+                    enqueued_ms: now,
+                    probe_sent_ms: Some(now),
+                });
+            }
+            if let Some(oldest) = probes_out.first() {
+                qos.user_delay_response_elapsed(1, (now - oldest) as u128);
+            }
+        }
+
+        if now % 1000 == 0 {
+            qos.update_display_data(
+                "sim",
+                encoded_this_second,
+                (sent_bits_this_second / 8.0) as usize,
+            );
+            encoded_this_second = 0;
+            sent_bits_this_second = 0.0;
+        }
+
+        if now % 100 == 0 {
+            let queue_ms = (queued_bits / capacity_kbps.max(1.0)) as u32;
+            let ratio = qos.ratio();
+            trace.push((now, queue_ms, ratio));
+            if now >= RESTORE_MS {
+                if refill_ms.is_none() && ratio >= ratio_before_drop * 0.9 {
+                    refill_ms = Some(now - RESTORE_MS);
+                }
+            } else if now >= DROP_MS {
+                if settled_from.is_none() {
+                    peak_queue_ms = peak_queue_ms.max(queue_ms);
+                    if queue_ms < 100 {
+                        settled_from = Some(now);
+                    }
+                }
+                if let Some(from) = settled_from {
+                    if now > from + 2000 {
+                        settled_queue.push(queue_ms);
+                        if ratio < last_ratio * 0.8 {
+                            settled_cuts += 1;
+                        }
+                    }
+                }
+            } else if now >= DROP_MS - 100 {
+                ratio_before_drop = ratio;
+            }
+            last_ratio = ratio;
+        }
+    }
+    let worst_settled_queue_ms = settled_queue.iter().copied().max().unwrap_or(0);
+    PrivateReport {
+        seed,
+        min_fps,
+        peak_queue_ms,
+        settle_ms: settled_from.map(|from| from - DROP_MS),
+        worst_settled_queue_ms,
+        p95_settled_queue_ms: percentile_u32(&settled_queue, 0.95),
+        refill_ms,
+        settled_cuts,
+        trace,
+    }
+}
+
+/// Runs `run_private` over `SEEDS` and prints one line per seed.
+pub fn run_private_all() -> Vec<PrivateReport> {
+    let reports: Vec<PrivateReport> = SEEDS.map(run_private).collect();
+    for r in &reports {
+        println!(
+            "private seed {}: fps min {} peak {} ms settle {} worst settled queue {} ms p95 settled queue {} ms refill {}",
+            r.seed,
+            r.min_fps,
+            r.peak_queue_ms,
+            ms(r.settle_ms),
+            r.worst_settled_queue_ms,
+            r.p95_settled_queue_ms,
+            ms(r.refill_ms),
+        );
+    }
+    if let Ok(path) = std::env::var("RUSTDESK_QOS_SIM_CSV") {
+        use std::fmt::Write;
+        let mut csv = String::from("seed,time_ms,queue_ms,ratio\n");
+        for report in &reports {
+            for (t, queue, ratio) in &report.trace {
+                writeln!(csv, "{},{t},{queue},{ratio:.3}", report.seed).unwrap();
+            }
+        }
+        std::fs::write(path, csv).unwrap();
+    }
+    reports
+}
+
+fn ms(value: Option<u32>) -> String {
+    value
+        .map(|ms| format!("{} ms", ms))
+        .unwrap_or_else(|| "never".to_owned())
+}
+
+/// The bounds the private session has to meet on that link, over `SEEDS`.  The
+/// product needs: 60 fps throughout, a queue that a confirmed reply drains within
+/// a few seconds, a settled queue that stays near the latency target, and the
+/// viewer's quality back within a minute of the capacity returning.
+pub fn private_bound_violations(reports: &[PrivateReport]) -> Vec<String> {
+    let mut v = Vec::new();
+    for r in reports {
+        let mut check = |ok: bool, what: &str| {
+            if !ok {
+                v.push(format!("seed {}: {what}", r.seed));
+            }
+        };
+        check(r.min_fps == PRIVATE_FPS, "left 60 fps");
+        check(
+            r.settle_ms.is_some_and(|ms| ms <= 8_000),
+            "queue not settled within 8 s",
+        );
+        check(r.worst_settled_queue_ms <= 500, "settled queue left 500 ms");
+        check(
+            r.p95_settled_queue_ms <= 150,
+            "settled queue p95 over 150 ms",
+        );
+        check(
+            r.refill_ms.is_some_and(|ms| ms <= 45_000),
+            "quality not back within 45 s",
+        );
+    }
+    v
+}
+
+#[test]
+fn sim_private_session() {
+    let reports = run_private_all();
+    let violations = private_bound_violations(&reports);
+    assert!(violations.is_empty(), "{violations:#?}");
+}
+
+/// The same link with a picture that needs 3.6 Mbps however much it is asked
+/// for.  The level has to be found from what the stream sent: from the ratio
+/// alone it is twice too high, and the stream cuts the bitrate again and again
+/// to settle above a hundred milliseconds of queue.  Found once, the settled
+/// queue stays under a hundred.
+#[test]
+fn sim_private_session_where_the_picture_needs_less_than_the_bitrate_allows() {
+    let reports: Vec<PrivateReport> = SEEDS
+        .map(|seed| run_private_demand(seed, 3_600.0))
+        .collect();
+    let mut violations = private_bound_violations(&reports);
+    for r in &reports {
+        if r.worst_settled_queue_ms > 100 {
+            violations.push(format!(
+                "seed {}: settled queue left 100 ms: {}",
+                r.seed, r.worst_settled_queue_ms
+            ));
+        }
+        println!(
+            "private demand seed {}: peak {} ms settle {} worst settled queue {} ms p95 settled queue {} ms settled cuts {} refill {}",
+            r.seed,
+            r.peak_queue_ms,
+            ms(r.settle_ms),
+            r.worst_settled_queue_ms,
+            r.p95_settled_queue_ms,
+            r.settled_cuts,
+            ms(r.refill_ms),
+        );
+        if r.settled_cuts > 1 {
+            violations.push(format!(
+                "seed {}: cut {} times after settling",
+                r.seed, r.settled_cuts
+            ));
+        }
+    }
+    assert!(violations.is_empty(), "{violations:#?}");
 }
 
 /// Replays `qos_trace` lines through a fresh controller and returns

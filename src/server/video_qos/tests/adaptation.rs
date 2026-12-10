@@ -22,7 +22,7 @@ fn second(qos: &mut VideoQoS, delay: u32, dynamic: bool) {
     sync_bitrate(qos);
     qos.user_network_delay(1, delay);
     sync_bitrate(qos);
-    qos.update_display_data(DISPLAY, encoded);
+    qos.update_display_data(DISPLAY, encoded, 0);
     sync_bitrate(qos);
 }
 

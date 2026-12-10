@@ -45,6 +45,44 @@ delay:
     delays immediately. Old minima expire after 20 fresh replies; a higher window
     minimum is learned gradually only when the recent floor is no longer rising.
     Outstanding-probe checks and their late replies do not age this window.
+
+private session:
+    One account's own devices behind one relay.  The picture stays at 60 fps and only
+    the bitrate answers a slow link.  It opens at PRIVATE_START_RATIO: the first
+    key frame of a higher rate fills seconds of a slow link before the first reply
+    comes back.  It grows by PRIVATE_RAMP once a second while the replies stay
+    clean and the level is unknown.  A probe waits behind the video it measures, so
+    twenty go out every second and are answered in their turn: the queue is read
+    twenty times a second while it is still growing.  The path's own round trip is
+    the baseline, the same window as above fed one sample a second.  A reply 80 ms
+    over it is a bad reply.  One that is 300 ms deep is cut at once, by its depth.
+    Any other is cut by the second bad reply in a row: to the rate the replies
+    show the link carrying while the queue is still rising, and otherwise only as
+    far as it takes to empty a queue that is no longer rising within a second and
+    a half.  The bitrate comes back to the level, the rate the replies last showed
+    the link carrying less a margin: 20 percent a second up to seven tenths of it,
+    5 percent up to nine.  Beyond it the bitrate is probed 10 percent a second
+    once half a minute has passed without congestion, twice as long after each
+    probe that fails at the level, up to two minutes, and only while the screen
+    moves.  A queue already coming down faster than that is left to finish: a
+    burst that is over.  Every further second of a probe that stays unanswered
+    costs 70 percent.
+
+    The level is a ratio, and an encoder sends less than it is asked for whenever
+    the picture does not need it.  Where the picture fills the link is therefore
+    the ratio cut from, times what the stream sent of what it was asked for, over
+    how much faster it was than the link, and the bitrate never lands above nine
+    tenths of that level.
+
+    That reading is low whenever the encoder sends in bursts, as VideoToolbox does
+    within the second its rate limit spans, at every key frame and on the frame
+    after its rate limit is raised: the steepest rise of the queue shows a burst,
+    not the stream.  A second of a moving picture that passes without one bad
+    reply is the other end of what is known: the link carried what the stream sent
+    in it.  When the bitrate has gone up since, the level is held at the mean of
+    the two rates, and the bitrate never lands above nine tenths of that.  A reply
+    deep enough to be cut at once says how deep the queue is and not how much
+    faster the stream is: from such a cut the clean second is all there is.
 */
 
 // Constants
@@ -54,6 +92,53 @@ pub const MAX_FPS: u32 = 120;
 pub const INIT_FPS: u32 = 15;
 const MIN_AUTO_FPS: u32 = 5;
 const PRIVATE_FPS: u32 = 60;
+// Private session: the queue over the path's own round trip that counts against
+// the link, and the first reply this deep that is answered without a second one.
+const PRIVATE_BAD_DELAY_MS: u32 = 80;
+const PRIVATE_DEEP_DELAY_MS: u32 = 300;
+// Replies to probes sent within this span before a reply tell how fast the queue
+// is rising; a hundred milliseconds of them is the shortest run that can.
+const PRIVATE_REPLY_WINDOW: Duration = Duration::from_millis(300);
+const PRIVATE_GROWTH_SPAN_MS: u128 = 100;
+// The stream has to run this much faster than the link before a rising queue is
+// cut without a confirmation.
+const PRIVATE_MIN_OVER: f32 = 1.3;
+// A growing queue is cut down to `PRIVATE_LAND` of the link's rate, never by less
+// than the floor nor more than the ceiling here, as a factor of the bitrate.
+const PRIVATE_LAND: f32 = 0.6;
+const PRIVATE_CUT_FLOOR: f32 = 0.1;
+const PRIVATE_CUT_MAX: f32 = 0.6;
+// The level is the rate before the cut over the stream's excess over the link,
+// with a margin for the bursts a picture has.
+const PRIVATE_LEVEL_MARGIN: f32 = 1.1;
+// A draining queue is emptied within this time, and no faster.
+const PRIVATE_DRAIN_TARGET_MS: u32 = 1500;
+// The bitrate comes back by these factors a second, below these shares of the level.
+const PRIVATE_GROW_FAST: f32 = 1.2;
+const PRIVATE_GROW_SLOW: f32 = 1.05;
+const PRIVATE_GROW_FAST_BELOW: f32 = 0.7;
+const PRIVATE_GROW_SLOW_BELOW: f32 = 0.9;
+// Above the level the bitrate is probed faster than it grows towards it: a step
+// that congests is cut back at once, so what limits the probing is the wait
+// before the next step, not the size of this one.
+const PRIVATE_PROBE: f32 = 1.10;
+// Probing above the level waits this long, twice as long after each probe that
+// congests at or near the level, up to the maximum.  Only such a probe says the
+// level is real: a cut from further under it, a link that got worse, starts the
+// wait over.
+const PRIVATE_HOLD: Duration = Duration::from_secs(30);
+const PRIVATE_HOLD_MAX: Duration = Duration::from_secs(120);
+const PRIVATE_PROBE_LEVEL: f32 = 0.95;
+const PRIVATE_PROBE_STALL_MS: u128 = 2000;
+// The rate a private session opens at, and what it grows by each second while
+// no level is known and the replies stay clean.
+const PRIVATE_START_RATIO: f32 = BR_MIN_HIGH_RESOLUTION;
+// A step is answered with a burst of a tenth of a second's worth of data, and
+// one that crosses the link is cut from as far over it as this is: a gentler
+// ramp crosses with a shorter queue.
+const PRIVATE_RAMP: f32 = 1.4;
+// A cut never lands above this share of the level it estimates.
+const PRIVATE_CUT_TO_LEVEL: f32 = 0.9;
 
 fn private_session() -> bool {
     crate::common::private_server_enabled()
@@ -64,6 +149,17 @@ fn default_fps(private_session: bool) -> u32 {
         PRIVATE_FPS
     } else {
         FPS
+    }
+}
+
+// The rate an encoder is opened at.  It follows `fps_cap_for`, so the encoder is
+// never opened at a rate the stream then does not run at: a hardware encoder
+// sizes its frames for the rate it is opened at.
+fn encoder_fps(private_session: bool, custom_fps: Option<u32>) -> u32 {
+    if private_session {
+        PRIVATE_FPS
+    } else {
+        custom_fps.unwrap_or(FPS).clamp(MIN_FPS, MAX_FPS)
     }
 }
 
@@ -83,13 +179,11 @@ fn fps_cap_for(
     auto_adjust_fps: Option<u32>,
 ) -> u32 {
     if private_session {
-        // A saved 30 is the old client default, not a request to leave 60.
-        // Decode backpressure is not allowed to pull a private session down:
-        // the picture has to stay at 60, and a slow link lowers bitrate instead.
-        let chosen = custom_fps
-            .filter(|value| *value > 0 && *value != FPS)
-            .unwrap_or(PRIVATE_FPS);
-        return chosen.max(PRIVATE_FPS).clamp(MIN_FPS, MAX_FPS);
+        // 60 whatever the viewer saved: 30 is the old client default, and a higher
+        // request only doubles the capture and encode work for frames no screen
+        // shows.  Decode backpressure does not pull it down either: a slow link
+        // lowers the bitrate instead.
+        return PRIVATE_FPS;
     }
     let mut fps = custom_fps.filter(|value| *value > 0).unwrap_or(FPS);
     if let Some(auto_adjust_fps) = auto_adjust_fps {
@@ -100,24 +194,13 @@ fn fps_cap_for(
     fps.clamp(MIN_FPS, MAX_FPS)
 }
 
-fn quality_fps_band(private_session: bool, target_ratio: f32) -> (u32, u32) {
-    if private_session {
-        return (30, PRIVATE_FPS);
-    }
+fn quality_fps_band(target_ratio: f32) -> (u32, u32) {
     if target_ratio >= BR_BEST {
         (8, 16)
     } else if target_ratio >= BR_BALANCED {
         (10, 20)
     } else {
         (12, 24)
-    }
-}
-
-fn starting_fps(private_session: bool, user_cap: u32) -> u32 {
-    if private_session {
-        user_cap
-    } else {
-        INIT_FPS.min(user_cap)
     }
 }
 
@@ -324,6 +407,230 @@ impl UserDelay {
     }
 }
 
+// A cut the private session's replies call for: the factor to multiply the bitrate
+// by, and the stream's rate over the link's when the replies show it.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct PrivateCut {
+    factor: f32,
+    over: Option<f32>,
+}
+
+/// What the private controller keeps for one viewer.  The public controller reads
+/// one reply a second; this one keeps twenty probes in flight, because a probe
+/// waits behind the video it measures.
+#[derive(Default, Debug, Clone)]
+struct PrivateDelay {
+    // Replies to probes sent since the last cut, oldest first: when the probe went
+    // out, and how far over the path's round trip its reply came back.
+    replies: VecDeque<(Instant, u32)>,
+    consecutive_bad: usize,
+    // Every bad reply of the session, stalled seconds included: whether a second
+    // went by without one is read off its count.
+    bad_replies: u32,
+    // The second of the stall in progress that was last answered with a cut.
+    stall_second: Option<u128>,
+    // When the round-trip window was last given a sample.
+    round_trip_fed_at: Option<Instant>,
+    // The replies of the second being logged.
+    logged: RepliesThisSecond,
+}
+
+// A second of a private session that passed with the picture moving and without
+// a bad reply or a cut.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct CleanSecond {
+    // What the stream sent, as a ratio: the rate the link was seen to carry.
+    sent: f32,
+    // The ratio the stream was asked for.
+    asked: f32,
+}
+
+// What one second of replies looked like, for the line the controller logs.
+#[derive(Default, Debug, Clone)]
+struct RepliesThisSecond {
+    since: Option<Instant>,
+    count: u32,
+    shortest: u32,
+    longest: u32,
+    total: u64,
+}
+
+impl RepliesThisSecond {
+    // Notes a reply.  `Some` with the count and the shortest, average and longest
+    // delay once the second is over.
+    fn note(&mut self, delay: u32, now: Instant) -> Option<(u32, u32, u32, u32)> {
+        let since = *self.since.get_or_insert(now);
+        if self.count > 0 && now.saturating_duration_since(since) >= Duration::from_secs(1) {
+            let second = (
+                self.count,
+                self.shortest,
+                (self.total / self.count as u64) as u32,
+                self.longest,
+            );
+            *self = Default::default();
+            return Some(second);
+        }
+        self.count += 1;
+        self.shortest = if self.count == 1 {
+            delay
+        } else {
+            self.shortest.min(delay)
+        };
+        self.longest = self.longest.max(delay);
+        self.total += delay as u64;
+        None
+    }
+}
+
+// The cut a reply this deep calls for on its own: it says how deep the queue is,
+// not how much faster the stream is than the link.
+fn cut_by_depth(excess: u32) -> f32 {
+    if excess < 400 {
+        0.4
+    } else {
+        0.25
+    }
+}
+
+impl PrivateDelay {
+    /// Reads the reply that came `delay` ms after its probe went out, at `now`.
+    /// `Some` when the bitrate has to come down.
+    fn reply(
+        &mut self,
+        round_trip: &mut RttCalculator,
+        delay: u32,
+        now: Instant,
+        last_cut: Option<Instant>,
+    ) -> Option<PrivateCut> {
+        self.stall_second = None;
+        // One sample a second keeps the window at the public path's twenty
+        // seconds: at twenty a second, its minimum would follow the queue up.
+        if self.round_trip_fed_at.map_or(true, |fed| {
+            now.saturating_duration_since(fed) >= Duration::from_secs(1)
+        }) {
+            self.round_trip_fed_at = Some(now);
+            round_trip.update(delay);
+        }
+        let base = round_trip.get_rtt().unwrap_or(delay);
+        let excess = delay.saturating_sub(base);
+        let sent = now
+            .checked_sub(Duration::from_millis(delay as u64))
+            .unwrap_or(now);
+        if last_cut.is_some_and(|cut| sent < cut) {
+            // Sent before the cut took effect, so it answers the rate that was in
+            // effect then and cannot judge the cut.  A bad one still counts: the
+            // cut has not been seen to work.
+            if excess >= PRIVATE_BAD_DELAY_MS {
+                self.consecutive_bad += 1;
+                self.bad_replies += 1;
+            }
+            return None;
+        }
+        self.replies.push_back((sent, excess));
+        while self
+            .replies
+            .front()
+            .is_some_and(|(at, _)| sent.saturating_duration_since(*at) > PRIVATE_REPLY_WINDOW)
+        {
+            self.replies.pop_front();
+        }
+        if excess < PRIVATE_BAD_DELAY_MS {
+            self.consecutive_bad = 0;
+            return None;
+        }
+        self.bad_replies += 1;
+        if self.consecutive_bad == 0 {
+            self.consecutive_bad = 1;
+            // One reply may be a burst or a hiccup; the next ones tell, unless
+            // the queue is too deep to wait for them.
+            return (excess >= PRIVATE_DEEP_DELAY_MS).then(|| PrivateCut {
+                factor: cut_by_depth(excess),
+                over: None,
+            });
+        }
+        self.consecutive_bad += 1;
+        let (growing, over) = self.growth();
+        // The replies since the last cut do not show its effect yet.
+        let over = over?;
+        let land = |over: f32| (PRIVATE_LAND / over).clamp(PRIVATE_CUT_FLOOR, PRIVATE_CUT_MAX);
+        let factor = if growing {
+            land(over)
+        } else if self.emptying(excess) {
+            // Nothing to add to a queue already draining within the target.
+            return None;
+        } else {
+            // Draining: only as far as it takes to empty within the target.
+            let factor = (1.0 - excess as f32 / PRIVATE_DRAIN_TARGET_MS as f32) / over;
+            if factor >= 0.9 {
+                return None;
+            }
+            factor.clamp(PRIVATE_CUT_FLOOR, 0.9)
+        };
+        Some(PrivateCut {
+            factor,
+            over: Some(over),
+        })
+    }
+
+    // Whether the queue is going down fast enough to empty within the target on
+    // its own, between the last two replies.
+    fn emptying(&self, excess: u32) -> bool {
+        let Some((sent, _)) = self.replies.back() else {
+            return false;
+        };
+        let Some((previous_sent, previous_excess)) = self.replies.iter().rev().nth(1) else {
+            return false;
+        };
+        let fall = previous_excess.saturating_sub(excess);
+        let span_ms = sent.saturating_duration_since(*previous_sent).as_millis();
+        span_ms > 0
+            && fall as f32 / span_ms as f32 >= excess as f32 / PRIVATE_DRAIN_TARGET_MS as f32
+    }
+
+    // Whether the queue is still rising between the replies at hand, and how much
+    // faster the stream is than the link: one plus the steepest rise over any
+    // hundred milliseconds of them.  `None` without a hundred milliseconds of
+    // replies.
+    fn growth(&self) -> (bool, Option<f32>) {
+        let mut over: Option<f32> = None;
+        for (older, (sent, excess)) in self.replies.iter().enumerate() {
+            for (later, later_excess) in self.replies.iter().skip(older + 1) {
+                let span_ms = later.saturating_duration_since(*sent).as_millis();
+                if span_ms < PRIVATE_GROWTH_SPAN_MS {
+                    continue;
+                }
+                let rise = 1.0 + (*later_excess as f32 - *excess as f32) / span_ms as f32;
+                over = Some(over.map_or(rise, |steepest| steepest.max(rise)));
+            }
+        }
+        let mut latest = self.replies.iter().rev();
+        let rising = matches!(
+            (latest.next(), latest.next()),
+            (Some((_, last)), Some((_, previous))) if last.saturating_add(10) >= *previous
+        );
+        (
+            rising && over.is_some_and(|over| over >= PRIVATE_MIN_OVER),
+            over,
+        )
+    }
+
+    // A probe still out this long shows that nothing else is getting through
+    // either: every further second of it is answered with a cut.
+    fn stalled(&mut self, elapsed_ms: u128) -> bool {
+        if elapsed_ms <= PRIVATE_PROBE_STALL_MS {
+            return false;
+        }
+        let second = elapsed_ms / 1000;
+        if self.stall_second == Some(second) {
+            return false;
+        }
+        self.stall_second = Some(second);
+        self.consecutive_bad = self.consecutive_bad.max(1);
+        self.bad_replies += 1;
+        true
+    }
+}
+
 // User session data structure
 #[derive(Default, Debug, Clone)]
 struct UserData {
@@ -331,20 +638,22 @@ struct UserData {
     custom_fps: Option<u32>,
     quality: Option<(i64, Quality)>, // (time, quality)
     delay: UserDelay,
+    private: PrivateDelay,
     record: bool,
     joined_at: Option<Instant>, // set by on_connection_open; the start-up guard's clock
 }
 
 impl UserData {
     // The frame rate this viewer asked for, from its custom or auto-adjust limit.
-    fn fps_cap(&self) -> u32 {
-        fps_cap_for(private_session(), self.custom_fps, self.auto_adjust_fps)
+    fn fps_cap(&self, private_session: bool) -> u32 {
+        fps_cap_for(private_session, self.custom_fps, self.auto_adjust_fps)
     }
 }
 
 #[derive(Default, Debug, Clone)]
 struct DisplayData {
     send_counter: usize, // Number of times encode during period
+    sent_bytes: usize,   // Bytes of what was encoded during the period
     support_changing_quality: bool,
 }
 
@@ -357,6 +666,27 @@ pub struct VideoQoS {
     bitrate_store: u32,
     adjust_ratio_instant: Instant,
     abr_config: bool,
+    // The kind of session never changes while it lasts, so it is read once.
+    private_session: bool,
+    // The private session's estimate of the link: the bitrate the replies last
+    // showed it carrying, as a ratio, when probing above it is allowed again, and
+    // the last cut and the last change of bitrate.
+    private_level: Option<f32>,
+    private_hold: Duration,
+    private_probe_after: Option<Instant>,
+    private_last_cut: Option<Instant>,
+    private_last_change: Option<Instant>,
+    // What the private session's stream sent in the last second, in kbps, and
+    // when that second started.
+    private_sent_kbps: u32,
+    private_second_at: Option<Instant>,
+    // The last second that passed with the picture moving and no bad reply or
+    // cut: what the stream sent in it as a ratio, the rate the link was seen to
+    // carry, and the ratio it was asked for.  It lasts until the next second
+    // closes, or the next cut.
+    private_clean: Option<CleanSecond>,
+    // The viewers' bad replies when the second being measured began.
+    private_second_bad: u32,
     first_reply_adjusts_ratio: bool, // false on Linux, where it can create vaapi twice
     #[cfg(test)]
     test_now: Option<Instant>,
@@ -372,6 +702,16 @@ impl Default for VideoQoS {
             bitrate_store: 0,
             adjust_ratio_instant: Instant::now(),
             abr_config: true,
+            private_session: private_session(),
+            private_level: None,
+            private_hold: PRIVATE_HOLD,
+            private_probe_after: None,
+            private_last_cut: None,
+            private_last_change: None,
+            private_sent_kbps: 0,
+            private_second_at: None,
+            private_clean: None,
+            private_second_bad: 0,
             first_reply_adjusts_ratio: !cfg!(target_os = "linux"),
             #[cfg(test)]
             test_now: None,
@@ -461,7 +801,7 @@ impl VideoQoS {
         };
         self.users.insert(id, user);
         self.abr_config = Config::get_option("enable-abr") != "N";
-        if private_session() {
+        if self.private_session {
             self.fps = PRIVATE_FPS;
         }
     }
@@ -503,10 +843,9 @@ impl VideoQoS {
     pub fn user_fps_limit(&self) -> u32 {
         self.users
             .values()
-            .map(|u| u.custom_fps.unwrap_or(default_fps(private_session())))
+            .map(|u| encoder_fps(self.private_session, u.custom_fps))
             .min()
-            .unwrap_or(default_fps(private_session()))
-            .clamp(MIN_FPS, MAX_FPS)
+            .unwrap_or(default_fps(self.private_session))
     }
 
     pub fn user_image_quality(&mut self, id: i32, image_quality: i32) {
@@ -524,10 +863,16 @@ impl VideoQoS {
         };
 
         let quality = Some((hbb_common::get_time(), convert_quality(image_quality)));
+        // The first quality of a private session only sets the ceiling: the
+        // stream opens low and grows while the replies stay clean.
+        let opens = self.users.values().all(|u| u.quality.is_none());
         if let Some(user) = self.users.get_mut(&id) {
             user.quality = quality;
             // update ratio directly
             self.ratio = self.latest_quality().ratio();
+        }
+        if self.private_session && opens {
+            self.ratio = self.ratio.min(PRIVATE_START_RATIO);
         }
     }
 
@@ -538,13 +883,41 @@ impl VideoQoS {
     }
 
     pub fn user_network_delay(&mut self, id: i32, delay: u32) {
+        if self.private_session {
+            let now = self.now();
+            let last_cut = self.private_last_cut;
+            let mut second = None;
+            let cut = self.users.get_mut(&id).and_then(|user| {
+                second = user.private.logged.note(delay, now);
+                user.private
+                    .reply(&mut user.delay.rtt_calculator, delay, now, last_cut)
+            });
+            if let Some(cut) = cut {
+                self.private_cut(id, cut.factor, cut.over);
+            }
+            // One line a second, as the video service reports its frames.
+            if let Some((count, shortest, average, longest)) = second {
+                let path = self
+                    .users
+                    .get(&id)
+                    .and_then(|user| user.delay.rtt_calculator.get_rtt())
+                    .unwrap_or_default();
+                log::debug!(
+                    "private qos: viewer {id} {count} replies this second, round trip {shortest}/{average}/{longest} ms, the path's own {path} ms, ratio {:.3}, level {}",
+                    self.ratio,
+                    self.private_level
+                        .map_or("-".to_owned(), |level| format!("{level:.3}")),
+                );
+            }
+            return;
+        }
         let target_ratio = self.latest_quality().ratio();
         // Fewer frames only save bytes with encoders that size frames for a fixed rate;
         // bitrate-targeted encoders keep the bitrate, so the bitrate has to come down first.
         let bitrate_first = self.can_reduce_bitrate();
 
         // For bad network, small fps means quick reaction and high quality
-        let (min_fps, normal_fps) = quality_fps_band(private_session(), target_ratio);
+        let (min_fps, normal_fps) = quality_fps_band(target_ratio);
 
         // Calculate minimum acceptable delay-fps product
         let dividend_ms = DELAY_THRESHOLD_150MS * min_fps;
@@ -566,11 +939,8 @@ impl VideoQoS {
             // Each viewer adapts from its own target, starts at INIT_FPS and is capped
             // by its own limit.  The stream follows the slowest viewer in adjust_fps;
             // neither that minimum nor another viewer's limit feeds back into it.
-            let user_cap = user.fps_cap();
-            let current_fps = user
-                .delay
-                .fps
-                .unwrap_or(starting_fps(private_session(), user_cap));
+            let user_cap = user.fps_cap(self.private_session);
+            let current_fps = user.delay.fps.unwrap_or(INIT_FPS.min(user_cap));
             let mut fps = current_fps;
 
             // Adaptive FPS adjustment based on network delay:
@@ -641,11 +1011,6 @@ impl VideoQoS {
                 && user.delay.needs_bitrate_reduction()
                 && user.delay.replies_after_bitrate_reduction.is_none();
             fps = fps.clamp(MIN_FPS, user_cap);
-            if private_session() {
-                // Congestion still reduces bitrate above. It must not put a
-                // private session back at the old 15 fps floor.
-                fps = user_cap;
-            }
             // first network delay message
             adjust_ratio = user.delay.fps.is_none();
             user.delay.fps = Some(fps);
@@ -677,6 +1042,16 @@ impl VideoQoS {
     }
 
     pub fn user_delay_response_elapsed(&mut self, id: i32, elapsed: u128) {
+        if self.private_session {
+            let stalled = self
+                .users
+                .get_mut(&id)
+                .is_some_and(|user| user.private.stalled(elapsed));
+            if stalled {
+                self.private_cut(id, 0.3, None);
+            }
+            return;
+        }
         let Some(user) = self.users.get_mut(&id) else {
             return;
         };
@@ -690,28 +1065,223 @@ impl VideoQoS {
         let reference = match user.delay.stall_reference_fps {
             Some(reference) => reference,
             None => {
-                let reference = user.delay.fps.unwrap_or(INIT_FPS.min(user.fps_cap()));
+                let reference = user
+                    .delay
+                    .fps
+                    .unwrap_or(INIT_FPS.min(user.fps_cap(self.private_session)));
                 user.delay.stall_reference_fps = Some(reference);
                 user.delay.on_reduction(reference);
                 reference
             }
         };
         let divisor = 1u32 << ((elapsed / 1000) as u32).saturating_sub(1).min(5);
-        let user_cap = user.fps_cap();
+        let user_cap = user.fps_cap(self.private_session);
         // The floor is a floor, not a lift: a target already below it stays.
         let current = user.delay.fps.unwrap_or(reference);
-        let mut fps = (reference / divisor)
+        let fps = (reference / divisor)
             .clamp(MIN_AUTO_FPS.min(user_cap), user_cap)
             .min(current);
-        if private_session() {
-            fps = user_cap;
-        }
         user.delay.fps = Some(fps);
         log::trace!(
             "qos_trace t={} id={id} timeout={elapsed} fps={fps}",
             hbb_common::get_time()
         );
         self.adjust_fps();
+    }
+}
+
+// Private session: 60 fps whatever the link, and only the bitrate answers it.
+impl VideoQoS {
+    // Brings the bitrate down by `factor`.  A cut the replies show to come from
+    // the stream running faster than the link also moves the level to the rate
+    // they show the link carrying, and lengthens the wait before the bitrate may
+    // go above it again when it started at or near the level.
+    fn private_cut(&mut self, id: i32, factor: f32, over: Option<f32>) {
+        if !self.in_vbr_state() {
+            return;
+        }
+        let before = self.ratio;
+        let min = self.min_ratio();
+        let max = self.latest_quality().ratio();
+        if before <= min * 1.02 {
+            return;
+        }
+        let now = self.now();
+        let sent = self.sent_share();
+        // A clean second before the bitrate went up says the link carries at
+        // least what it sent.  Where it congests now is above that and below
+        // the stream's rate: between the two, nearer neither.  At the same
+        // bitrate the second says nothing: the link may have got worse since.
+        let clean = self.private_clean.filter(|clean| clean.asked < before);
+        // What the stream runs at now is the other end, when it has run long
+        // enough at this bitrate to say: a step taken just before the cut is
+        // asked for, not yet seen.
+        let from_clean = clean.map(|clean| {
+            (clean.sent * (before * sent).max(clean.sent)).sqrt() / PRIVATE_LEVEL_MARGIN
+        });
+        let level_estimate = match over.filter(|over| *over >= PRIVATE_MIN_OVER) {
+            Some(over) => {
+                let estimate = before * sent / (over * PRIVATE_LEVEL_MARGIN);
+                Some(match from_clean {
+                    Some(from_clean) => estimate.max(from_clean),
+                    None => estimate,
+                })
+            }
+            // Without the stream's excess over the link the replies say no more
+            // than a clean second does about where the level is: the queue may
+            // just have been deep.
+            None => from_clean,
+        };
+        match level_estimate {
+            Some(estimate) => match self.private_level {
+                None => {
+                    self.private_level = Some(estimate);
+                    self.private_hold = PRIVATE_HOLD;
+                }
+                Some(level) => {
+                    // A cut from the level itself shows that probing above it
+                    // has to wait longer; one from under it only shows that
+                    // the link got worse.
+                    if before >= level * PRIVATE_PROBE_LEVEL {
+                        self.private_hold = (self.private_hold * 2).min(PRIVATE_HOLD_MAX);
+                    } else {
+                        self.private_hold = PRIVATE_HOLD;
+                    }
+                    // The latest cut says the most about the link: it has just
+                    // shown the rate it carries, whether lower or higher than before.
+                    self.private_level = Some(estimate);
+                }
+            },
+            None => {}
+        }
+        self.private_clean = None;
+        self.private_level = self.private_level.map(|level| level.clamp(min, max));
+        self.ratio = (before * factor).clamp(min, max);
+        // An encoder that sends less than it is asked for keeps doing so until
+        // it is asked for less than the link carries: only under the level does
+        // the cut reach the stream.
+        if let Some(level) = level_estimate {
+            self.ratio = self
+                .ratio
+                .min((level * PRIVATE_CUT_TO_LEVEL).clamp(min, max));
+        }
+        self.private_last_cut = Some(now);
+        self.private_last_change = Some(now);
+        self.private_probe_after = Some(now + self.private_hold);
+        if let Some(user) = self.users.get_mut(&id) {
+            user.private.replies.clear();
+        }
+        self.reset_send_counters();
+        hbb_common::throttled_log!(
+            Duration::from_secs(1),
+            debug,
+            "private qos: viewer {id} cut the bitrate {:.3} -> {:.3} (x{:.2}, stream over link {}, sent {} of what it was asked), level {}, probe again in {} s",
+            before,
+            self.ratio,
+            factor,
+            over.map_or("-".to_owned(), |over| format!("{over:.2}")),
+            sent,
+            self.private_level.map_or("-".to_owned(), |level| format!("{level:.3}")),
+            self.private_hold.as_secs(),
+        );
+    }
+
+    // The rate of what the displays have sent since the last report, in kbps,
+    // over `ran`.
+    fn sent_this_second(&self, ran: Duration) -> u32 {
+        let sent: usize = self.displays.values().map(|d| d.sent_bytes).sum();
+        (sent as u128 * 8_000 / ran.as_micros().max(1)) as u32
+    }
+
+    // The stream's rate: the last whole second, or the part of this one that
+    // has run when it was the faster.  A burst that has just begun is what is
+    // being cut.
+    fn stream_kbps(&self) -> u32 {
+        let part = self
+            .private_second_at
+            .filter(|at| self.since(*at) >= Duration::from_millis(200))
+            .map_or(0, |at| self.sent_this_second(self.since(at)));
+        self.private_sent_kbps.max(part)
+    }
+
+    // The share of the rate it is asked for that the stream sent.  All of it
+    // when nothing was sent or nothing was asked: a stream that is not running
+    // says nothing about where the link is.
+    fn sent_share(&self) -> f32 {
+        let sent = self.stream_kbps();
+        if sent == 0 || self.bitrate_store == 0 {
+            return 1.0;
+        }
+        (sent as f32 / self.bitrate_store as f32).min(1.0)
+    }
+
+    fn private_bad_replies(&self) -> u32 {
+        self.users
+            .values()
+            .map(|user| user.private.bad_replies)
+            .sum()
+    }
+
+    // Called once a second: the bitrate goes back up while the screen moves and
+    // no viewer has a bad reply at hand, a fifth a second up to seven tenths of
+    // the level, five percent up to nine, and a tenth beyond once the hold has
+    // passed.
+    fn private_display_data(&mut self) {
+        let dynamic_screen = self
+            .displays
+            .values()
+            .any(|d| d.send_counter >= ADJUST_RATIO_INTERVAL * DYNAMIC_SCREEN_THRESHOLD);
+        let now = self.now();
+        // What the stream sent in the second being closed.  A part of a second
+        // too short to say is not a second.
+        if let Some(at) = self.private_second_at {
+            let ran = self.since(at);
+            if ran >= Duration::from_millis(200) {
+                self.private_sent_kbps = self.sent_this_second(ran);
+                // The second passed clean when the picture moved all through it,
+                // the bitrate stood still, and no reply was bad and none was cut.
+                let unmoved = self
+                    .private_last_change
+                    .map_or(true, |changed| changed <= at);
+                let clean = dynamic_screen
+                    && unmoved
+                    && self.private_bad_replies() == self.private_second_bad
+                    && self.private_sent_kbps > 0;
+                self.private_clean = clean.then(|| CleanSecond {
+                    sent: self.ratio * self.sent_share(),
+                    asked: self.ratio,
+                });
+            }
+        }
+        self.private_second_bad = self.private_bad_replies();
+        self.private_second_at = Some(now);
+        self.reset_send_counters();
+        if !self.in_vbr_state() {
+            self.ratio = self.latest_quality().ratio();
+            return;
+        }
+        let settled = self.private_last_change.map_or(true, |at| {
+            now.saturating_duration_since(at) >= Duration::from_secs(1)
+        });
+        if !dynamic_screen || !settled || self.users.values().any(|u| u.private.consecutive_bad > 0)
+        {
+            return;
+        }
+        let ceiling = self.private_level.unwrap_or(f32::INFINITY);
+        let rate = if self.private_level.is_none() {
+            PRIVATE_RAMP
+        } else if self.ratio < ceiling * PRIVATE_GROW_FAST_BELOW {
+            PRIVATE_GROW_FAST
+        } else if self.ratio < ceiling * PRIVATE_GROW_SLOW_BELOW {
+            PRIVATE_GROW_SLOW
+        } else if self.private_probe_after.is_some_and(|after| now >= after) {
+            PRIVATE_PROBE
+        } else {
+            return;
+        };
+        let max = self.latest_quality().ratio();
+        self.ratio = (self.ratio * rate).clamp(self.min_ratio(), max);
+        self.private_last_change = Some(now);
     }
 }
 
@@ -726,11 +1296,21 @@ impl VideoQoS {
         self.displays.remove(video_service_name);
     }
 
-    pub fn update_display_data(&mut self, video_service_name: &str, send_counter: usize) {
+    pub fn update_display_data(
+        &mut self,
+        video_service_name: &str,
+        send_counter: usize,
+        sent_bytes: usize,
+    ) {
         if let Some(display) = self.displays.get_mut(video_service_name) {
             display.send_counter += send_counter;
+            display.sent_bytes += sent_bytes;
         }
         self.adjust_fps();
+        if self.private_session {
+            self.private_display_data();
+            return;
+        }
         let abr_enabled = self.in_vbr_state();
         if abr_enabled {
             if self.since(self.adjust_ratio_instant).as_secs() >= ADJUST_RATIO_INTERVAL as u64 {
@@ -749,7 +1329,7 @@ impl VideoQoS {
     fn highest_fps(&self) -> u32 {
         self.users
             .values()
-            .map(|u| u.fps_cap())
+            .map(|u| u.fps_cap(self.private_session))
             .min()
             .unwrap_or(FPS)
             .clamp(MIN_FPS, MAX_FPS)
@@ -806,7 +1386,9 @@ impl VideoQoS {
 
     // Every ratio adjustment starts a new window for the dynamic screen counters.
     fn reset_send_counters(&mut self) {
-        self.displays.values_mut().for_each(|d| d.send_counter = 0);
+        self.displays
+            .values_mut()
+            .for_each(|d| (d.send_counter, d.sent_bytes) = (0, 0));
     }
 
     // Adjust quality ratio based on network delay and screen changes
@@ -904,17 +1486,18 @@ impl VideoQoS {
             .users
             .iter()
             .map(|u| {
-                u.1.delay
-                    .fps
-                    .unwrap_or(stream_fps_before_reply(private_session(), u.1.fps_cap()))
+                u.1.delay.fps.unwrap_or(stream_fps_before_reply(
+                    self.private_session,
+                    u.1.fps_cap(self.private_session),
+                ))
             })
             .min()
-            .unwrap_or(stream_fps_before_reply(private_session(), highest_fps));
+            .unwrap_or(stream_fps_before_reply(self.private_session, highest_fps));
 
         // Every viewer inside its first second keeps the stream at INIT_FPS to
         // ensure stability; each viewer carries its own start-up clock.
         // A private session starts at its 60 fps cap instead of that 15 fps floor.
-        if !private_session()
+        if !self.private_session
             && self.users.values().any(|u| {
                 u.joined_at
                     .is_some_and(|joined| self.since(joined).as_secs() < 1)
@@ -1010,13 +1593,428 @@ mod tests {
         assert_eq!(fps_cap_for(true, None, Some(30)), 60);
         assert_eq!(fps_cap_for(true, None, Some(15)), 60);
         assert_eq!(fps_cap_for(true, Some(30), Some(30)), 60);
-        assert_eq!(fps_cap_for(true, Some(120), Some(15)), 120);
+        assert_eq!(fps_cap_for(true, Some(120), Some(15)), 60);
         assert_eq!(fps_cap_for(false, None, Some(30)), 30);
         assert_eq!(stream_fps_before_reply(true, 60), 60);
         assert_eq!(stream_fps_before_reply(false, 60), INIT_FPS);
-        assert_eq!(quality_fps_band(true, BR_BEST), (30, 60));
-        assert_eq!(starting_fps(true, 60), 60);
-        assert_eq!(starting_fps(false, 60), INIT_FPS);
+        // The encoder is opened at the rate the stream runs at: a hardware encoder
+        // sizes its frames for that rate whatever the capture sends later.
+        assert_eq!(encoder_fps(true, None), 60);
+        assert_eq!(encoder_fps(true, Some(30)), 60);
+        assert_eq!(encoder_fps(true, Some(120)), 60);
+        assert_eq!(encoder_fps(false, None), FPS);
+        assert_eq!(encoder_fps(false, Some(120)), 120);
+        assert_eq!(quality_fps_band(BR_BEST), (8, 16));
+    }
+
+    // A private session with variable bitrate available, as the controller sets it
+    // up for a connection.
+    fn private_qos() -> VideoQoS {
+        let mut qos = VideoQoS {
+            private_session: true,
+            fps: PRIVATE_FPS,
+            ..smoke::session(PRIVATE_FPS, Quality::Custom(1.0))
+        };
+        qos.abr_config = true;
+        qos.new_display("test".to_owned());
+        qos.set_support_changing_quality("test", true);
+        qos.user_image_quality(1, 50 << 8);
+        qos
+    }
+
+    fn close(a: f32, b: f32) -> bool {
+        (a - b).abs() < 1e-6
+    }
+
+    #[test]
+    fn private_session_runs_and_opens_the_encoder_at_sixty_whatever_the_viewer_sends() {
+        let mut qos = private_qos();
+        assert_eq!(qos.user_fps_limit(), 60);
+        qos.user_custom_fps(1, 30);
+        qos.user_auto_adjust_fps(1, 15);
+        assert_eq!(qos.user_fps_limit(), 60);
+        assert_eq!(qos.fps(), 60);
+        // A stalled probe used to halve the frame rate every second.  It costs the
+        // bitrate 70 percent a second instead, and only once a second.
+        qos.user_delay_response_elapsed(1, 3000);
+        assert_eq!(qos.fps(), 60);
+        assert!(close(qos.ratio(), 0.3), "{}", qos.ratio());
+        qos.user_delay_response_elapsed(1, 3500);
+        assert!(close(qos.ratio(), 0.3), "{}", qos.ratio());
+        qos.user_delay_response_elapsed(1, 4000);
+        assert_eq!(qos.fps(), 60);
+        assert!(
+            close(qos.ratio(), BR_MIN_HIGH_RESOLUTION),
+            "down to the floor: {}",
+            qos.ratio()
+        );
+        qos.user_network_delay(1, 4000);
+        assert_eq!(qos.fps(), 60);
+    }
+
+    #[test]
+    fn private_session_cuts_a_rising_queue_at_the_second_reply_that_shows_its_rate() {
+        let mut qos = private_qos();
+        assert_eq!(qos.ratio(), 1.0);
+        // Probes go out every fifty milliseconds and the path's own round trip is
+        // twenty.  From the probe sent at 150 ms the stream runs three times the
+        // link: every reply then waits a hundred milliseconds longer than the
+        // last.  The first bad reply is waited out, the second shows the rise.
+        let mut clock = 0;
+        for (at, delay, ratio) in [
+            (20, 20, 1.0),
+            (70, 20, 1.0),
+            (120, 20, 1.0),
+            (170, 20, 1.0),
+            (320, 120, 1.0),
+            (470, 220, 0.2),
+            // The reply to a probe sent before the cut cannot judge it.
+            (620, 320, 0.2),
+            (670, 20, 0.2),
+        ] {
+            qos.advance_ms(at - clock);
+            clock = at;
+            qos.user_network_delay(1, delay);
+            assert!(
+                close(qos.ratio(), ratio),
+                "at {at} ms, after a reply {delay} ms long: {}",
+                qos.ratio()
+            );
+        }
+        assert_eq!(qos.fps(), 60);
+        // The bitrate comes back to the level that congested, the stream's rate
+        // over the link with a margin, and waits there for the hold to pass.
+        let mut ratios = Vec::new();
+        for _ in 0..8 {
+            qos.advance_ms(1000);
+            clock += 1000;
+            qos.user_network_delay(1, 20);
+            qos.update_display_data("test", 60, 0);
+            ratios.push(qos.ratio());
+        }
+        let level = 1.0 / (3.0 * PRIVATE_LEVEL_MARGIN);
+        assert!(
+            close(
+                ratios[3],
+                0.2 * PRIVATE_GROW_FAST * PRIVATE_GROW_SLOW * PRIVATE_GROW_SLOW * PRIVATE_GROW_SLOW
+            ),
+            "{ratios:?}"
+        );
+        assert!(
+            ratios[4..].iter().all(|ratio| close(*ratio, ratios[3])),
+            "no probing above the level before the hold: {ratios:?}"
+        );
+        assert!(
+            ratios[3] >= level * PRIVATE_GROW_SLOW_BELOW
+                && ratios[2] < level * PRIVATE_GROW_SLOW_BELOW,
+            "it stops as soon as it reaches nine tenths of the level: {ratios:?}"
+        );
+        // A static screen does not earn the bitrate back.
+        qos.advance_ms(1000);
+        clock += 1000;
+        qos.user_network_delay(1, 20);
+        qos.update_display_data("test", 2, 0);
+        assert_eq!(qos.ratio(), ratios[3]);
+        // The hold ran out thirty seconds after the cut.  Once it has passed the
+        // bitrate probes above the level.
+        qos.advance_ms(30_670 - clock);
+        clock = 30_670;
+        qos.user_network_delay(1, 20);
+        qos.update_display_data("test", 60, 0);
+        let probed = ratios[3] * PRIVATE_PROBE;
+        assert!(close(qos.ratio(), probed), "{}", qos.ratio());
+        assert!(probed > level, "the probe is above the level");
+        // This one fails: the stream now runs one and a half times the link, so
+        // the queue grows half as fast as before and every reply waits fifty
+        // milliseconds longer than the last.
+        for (at, delay) in [
+            (30_720, 20),
+            (30_795, 45),
+            (30_870, 70),
+            (30_945, 95),
+            (31_020, 120),
+            (31_100, 145),
+        ] {
+            qos.advance_ms(at - clock);
+            clock = at;
+            qos.user_network_delay(1, delay);
+        }
+        assert!(close(qos.ratio(), probed * 0.4), "{}", qos.ratio());
+        // A probe that fails at the level makes the next one wait twice as long.
+        assert_eq!(qos.private_hold, PRIVATE_HOLD * 2);
+        assert_eq!(qos.private_probe_after, Some(qos.now() + PRIVATE_HOLD * 2));
+    }
+
+    #[test]
+    fn private_session_answers_one_deep_reply_at_once_and_never_one_shallow_reply() {
+        let mut qos = private_qos();
+        // A burst that is over: a reply 100 ms over the path, then one 80 ms
+        // over.  The queue is coming down faster than the target asks, and the
+        // next reply is good.
+        let mut answered_at = 0;
+        for (at, delay, ratio) in [
+            (20, 20, 1.0),
+            (70, 20, 1.0),
+            (120, 20, 1.0),
+            (170, 20, 1.0),
+            (320, 120, 1.0),
+            (350, 100, 1.0),
+            (360, 60, 1.0),
+            // A reply 500 ms over the path is answered at once.
+            (870, 520, 0.25),
+            (920, 520, 0.25),
+            (1_420, 520, 0.25),
+            (1_470, 520, 0.25),
+            (1_520, 520, 0.25 * 2.0 / 3.0),
+            (1_670, 120, 0.25 * 2.0 / 3.0),
+            (1_720, 120, 0.25 * 2.0 / 3.0),
+            (1_770, 120, 0.25 * 2.0 / 3.0),
+        ] {
+            qos.advance_ms(at - answered_at);
+            answered_at = at;
+            qos.user_network_delay(1, delay);
+            assert!(
+                close(qos.ratio(), ratio),
+                "at {at} ms, after a reply {delay} ms long: {}",
+                qos.ratio()
+            );
+        }
+        assert_eq!(
+            qos.private_level, None,
+            "it does not say where the level is"
+        );
+    }
+
+    #[test]
+    fn private_session_starts_the_wait_over_when_the_link_drops_under_the_level() {
+        let mut qos = private_qos();
+        qos.private_level = Some(0.5);
+        qos.private_hold = PRIVATE_HOLD * 2;
+        qos.ratio = 0.3;
+        // The stream runs three times the link from under the level: the cut
+        // says the link got worse, and does not make the next probe wait longer.
+        let mut answered_at = 0;
+        for (at, delay) in [
+            (20, 20),
+            (70, 20),
+            (120, 20),
+            (170, 20),
+            (320, 120),
+            (470, 220),
+        ] {
+            qos.advance_ms(at - answered_at);
+            answered_at = at;
+            qos.user_network_delay(1, delay);
+        }
+        assert!(
+            close(qos.ratio(), BR_MIN_HIGH_RESOLUTION),
+            "{}",
+            qos.ratio()
+        );
+        assert_eq!(qos.private_hold, PRIVATE_HOLD);
+        assert_eq!(qos.private_probe_after, Some(qos.now() + PRIVATE_HOLD));
+    }
+
+    #[test]
+    fn private_session_opens_low_and_ramps_while_no_level_is_known() {
+        let mut qos = private_qos();
+        qos.users.get_mut(&1).unwrap().quality = None;
+        qos.user_image_quality(1, 50 << 8);
+        assert_eq!(qos.ratio(), PRIVATE_START_RATIO);
+        // A static screen earns no step.
+        qos.advance_ms(1000);
+        qos.user_network_delay(1, 20);
+        qos.update_display_data("test", 2, 0);
+        assert_eq!(qos.ratio(), PRIVATE_START_RATIO);
+        let mut ratios = Vec::new();
+        for _ in 0..4 {
+            qos.advance_ms(1000);
+            qos.user_network_delay(1, 20);
+            qos.update_display_data("test", 60, 0);
+            ratios.push(qos.ratio());
+        }
+        let step = |steps: u32| (PRIVATE_START_RATIO * PRIVATE_RAMP.powi(steps as i32)).min(1.0);
+        for (ratio, expected) in ratios.iter().zip([step(1), step(2), step(3), step(4)]) {
+            assert!(close(*ratio, expected), "{ratios:?}");
+        }
+        assert_eq!(qos.private_level, None);
+        assert_eq!(qos.fps(), 60);
+    }
+
+    // Answers the probes sent every fifty milliseconds from `at`, the path's own
+    // round trip being twenty: good ones until a burst holds its first reply
+    // `first` ms over the path and the next one 370 ms longer still, a hundred
+    // milliseconds after it, as a burst of 4.7 times the link would.
+    fn burst(qos: &mut VideoQoS, at: u64, first: u64) {
+        let mut clock = at;
+        for (sent, delay) in [
+            (at, 20),
+            (at + 50, 20),
+            (at + 100, 20),
+            (at + 150, 20),
+            (at + 300, first + 20),
+            (at + 400, first + 390),
+        ] {
+            qos.advance_ms(sent + delay - clock);
+            clock = sent + delay;
+            qos.user_network_delay(1, delay as u32);
+        }
+    }
+
+    #[test]
+    fn private_session_takes_the_level_from_a_clean_second_when_a_burst_exaggerates_the_rise() {
+        let mut qos = private_qos();
+        qos.ratio = 0.2;
+        // Asked for 4000 kbps, the picture sends all of it for a second.
+        qos.store_bitrate(4000);
+        qos.update_display_data("test", 0, 0);
+        qos.advance_ms(1000);
+        qos.user_network_delay(1, 20);
+        qos.update_display_data("test", 60, 500_000);
+        assert_eq!(
+            qos.private_clean,
+            Some(CleanSecond {
+                sent: 0.2,
+                asked: 0.2
+            })
+        );
+        // The second having passed clean, the bitrate takes a step up.
+        assert!(close(qos.ratio(), 0.2 * PRIVATE_RAMP), "{}", qos.ratio());
+        burst(&mut qos, 1000, 230);
+        // The rise alone would put the level at a fifth of what the link carried
+        // for a whole second.  The level is held between the two rates.
+        assert!(
+            close(
+                qos.private_level.unwrap(),
+                (0.2 * 0.2 * PRIVATE_RAMP).sqrt() / PRIVATE_LEVEL_MARGIN
+            ),
+            "{:?}",
+            qos.private_level
+        );
+        assert_eq!(qos.private_clean, None, "a cut spends the clean second");
+        assert_eq!(qos.fps(), 60);
+    }
+
+    #[test]
+    fn private_session_takes_the_level_from_a_clean_second_when_the_first_bad_reply_is_deep() {
+        let mut qos = private_qos();
+        qos.ratio = 0.2;
+        qos.store_bitrate(4000);
+        qos.update_display_data("test", 0, 0);
+        qos.advance_ms(1000);
+        qos.user_network_delay(1, 20);
+        qos.update_display_data("test", 60, 500_000);
+        assert!(close(qos.ratio(), 0.2 * PRIVATE_RAMP), "{}", qos.ratio());
+        // A reply 400 ms over the path is cut at once, by its depth: that says
+        // how deep the queue is and not how much faster the stream is, so the
+        // clean second is all the cut has.
+        qos.advance_ms(50);
+        qos.user_network_delay(1, 420);
+        assert!(
+            close(
+                qos.private_level.unwrap(),
+                0.2 * PRIVATE_RAMP.sqrt() / PRIVATE_LEVEL_MARGIN
+            ),
+            "{:?}",
+            qos.private_level
+        );
+        assert!(
+            close(qos.ratio(), BR_MIN_HIGH_RESOLUTION),
+            "{}",
+            qos.ratio()
+        );
+        assert_eq!(qos.fps(), 60);
+    }
+
+    #[test]
+    fn private_session_learns_from_a_clean_second_only_above_the_bitrate_it_ran_at() {
+        let mut qos = private_qos();
+        qos.ratio = 0.2;
+        qos.store_bitrate(4000);
+        // The level being known, the clean second earns no step: the cut comes
+        // from the bitrate the second ran at, and says the link got worse.
+        qos.private_level = Some(0.2);
+        qos.update_display_data("test", 0, 0);
+        qos.advance_ms(1000);
+        qos.user_network_delay(1, 20);
+        qos.update_display_data("test", 60, 500_000);
+        assert!(close(qos.ratio(), 0.2), "{}", qos.ratio());
+        burst(&mut qos, 1000, 230);
+        assert_eq!(qos.private_level, Some(BR_MIN_HIGH_RESOLUTION));
+
+        // A second with one bad reply in it is not clean.  The path's own round
+        // trip is twenty, and a reply 200 ms long is the first bad one.
+        let mut qos = private_qos();
+        qos.ratio = 0.2;
+        qos.private_level = Some(0.2);
+        qos.store_bitrate(4000);
+        qos.update_display_data("test", 0, 0);
+        qos.advance_ms(100);
+        qos.user_network_delay(1, 20);
+        qos.advance_ms(400);
+        qos.user_network_delay(1, 200);
+        qos.advance_ms(500);
+        qos.user_network_delay(1, 20);
+        qos.update_display_data("test", 60, 500_000);
+        assert_eq!(qos.private_clean, None);
+
+        // Nor is one in which the bitrate changed.
+        qos.update_display_data("test", 0, 0);
+        qos.advance_ms(500);
+        qos.user_network_delay(1, 20);
+        qos.ratio = 0.3;
+        qos.private_last_change = Some(qos.now());
+        qos.advance_ms(500);
+        qos.user_network_delay(1, 20);
+        qos.update_display_data("test", 60, 250_000);
+        assert_eq!(qos.private_clean, None);
+        qos.advance_ms(1000);
+        qos.user_network_delay(1, 20);
+        qos.update_display_data("test", 60, 500_000);
+        assert_eq!(
+            qos.private_clean,
+            Some(CleanSecond {
+                sent: 0.3,
+                asked: 0.3
+            })
+        );
+    }
+
+    #[test]
+    fn private_session_finds_the_level_from_what_the_stream_sent() {
+        let mut qos = private_qos();
+        // Asked for 6000 kbps, the picture sends 3000.
+        qos.update_display_data("test", 0, 0);
+        qos.advance_ms(1000);
+        qos.store_bitrate(6000);
+        qos.update_display_data("test", 0, 3_000_000 / 8);
+        let mut clock = 1000;
+        for (at, delay) in [
+            (1020, 20),
+            (1070, 20),
+            (1120, 20),
+            (1170, 20),
+            (1320, 120),
+            (1470, 220),
+        ] {
+            qos.advance_ms(at - clock);
+            clock = at;
+            qos.user_network_delay(1, delay);
+        }
+        // The stream ran three times the link, so the cut lands at a fifth of
+        // the bitrate. The level is half of what the ratio alone says, since the
+        // picture needed half, and the cut does not land above nine tenths of it.
+        let level = 1.0 * 0.5 / (3.0 * PRIVATE_LEVEL_MARGIN);
+        assert!(
+            close(qos.private_level.unwrap(), level),
+            "{:?}",
+            qos.private_level
+        );
+        assert!(
+            close(qos.ratio(), level * PRIVATE_CUT_TO_LEVEL),
+            "{}",
+            qos.ratio()
+        );
     }
 
     #[test]

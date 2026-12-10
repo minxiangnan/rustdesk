@@ -56,7 +56,7 @@ use scrap::camera;
 use serde_derive::Serialize;
 use serde_json::{json, value::Value};
 use std::{
-    collections::HashSet,
+    collections::{HashSet, VecDeque},
     net::{IpAddr, Ipv6Addr},
     num::NonZeroI64,
     path::PathBuf,
@@ -393,7 +393,11 @@ pub struct Connection {
         hbb_common::tokio::sync::oneshot::Receiver<ResultType<Option<u32>>>,
     )>,
     control_permissions: Option<ControlPermissions>,
-    last_test_delay: Option<Instant>,
+    // When each probe still waiting for its reply went out, oldest first.  A probe
+    // waits behind the video it measures, so a remote desktop viewer of a private
+    // session keeps many in flight and reads its queue twenty times a second;
+    // everything else waits for each reply before the next probe goes out.
+    probes_out: VecDeque<Instant>,
     network_delay: u32,
     lock_after_session_end: bool,
     show_remote_cursor: bool,
@@ -510,6 +514,8 @@ impl Subscriber for ConnInner {
 }
 
 const TEST_DELAY_TIMEOUT: Duration = Duration::from_secs(1);
+const PRIVATE_TEST_DELAY_TIMEOUT: Duration = Duration::from_millis(50);
+const PRIVATE_PROBES_OUT_MAX: usize = 60;
 const SEC30: Duration = Duration::from_secs(30);
 const H1: Duration = Duration::from_secs(3600);
 const MILLI1: Duration = Duration::from_millis(1);
@@ -611,7 +617,7 @@ impl Connection {
             #[cfg(windows)]
             privacy_preparation: None,
             control_permissions,
-            last_test_delay: None,
+            probes_out: VecDeque::new(),
             network_delay: 0,
             lock_after_session_end: false,
             show_remote_cursor: false,
@@ -711,8 +717,11 @@ impl Connection {
         if !conn.privacy_mode {
             conn.send_permission(Permission::PrivacyMode, false).await;
         }
-        let mut test_delay_timer =
-            crate::rustdesk_interval(time::interval_at(Instant::now(), TEST_DELAY_TIMEOUT));
+        // One probe goes out whenever the last one went out a period ago and the
+        // loop is free to send it: a period the loop was busy through is not
+        // caught up.  A private session asks a video viewer twenty times a second.
+        let private_session = crate::common::private_server_enabled();
+        let mut next_probe_at = Instant::now() + TEST_DELAY_TIMEOUT;
         let mut last_recv_time = Instant::now();
         let started = Instant::now();
 
@@ -1059,9 +1068,9 @@ impl Connection {
                                         break;
                                     }
                                     if conn.port_forward_socket.is_some() && conn.authorized {
-                                        log::info!("Port forward, last_test_delay is none: {}", conn.last_test_delay.is_none());
+                                        log::info!("Port forward, no probe is out: {}", conn.probes_out.is_empty());
                                         // Avoid TestDelay reply injection into rdp data stream
-                                        if conn.last_test_delay.is_none() {
+                                        if conn.probes_out.is_empty() {
                                             break;
                                         }
                                     }
@@ -1221,14 +1230,33 @@ impl Connection {
                     #[cfg(feature = "hwcodec")]
                     conn.update_supported_encoding();
                 }
-                _ = test_delay_timer.tick() => {
+                _ = time::sleep_until(next_probe_at) => {
+                    let reads_queue = conn.is_video_viewer();
+                    // A private session reads a video viewer's queue twenty times
+                    // a second and keeps many probes in flight to do it.
+                    let fast = private_session && reads_queue;
+                    next_probe_at = Instant::now()
+                        + if fast {
+                            PRIVATE_TEST_DELAY_TIMEOUT
+                        } else {
+                            TEST_DELAY_TIMEOUT
+                        };
                     if last_recv_time.elapsed() >= SEC30 {
                         conn.on_close("Timeout", true).await;
                         break;
                     }
-                    // The control end will jump out of the loop after receiving LoginResponse and will not reply to the TestDelay
-                    if conn.last_test_delay.is_none() && !(conn.port_forward_socket.is_some() && conn.authorized) {
-                        conn.last_test_delay = Some(Instant::now());
+                    // The control end will jump out of the loop after receiving
+                    // LoginResponse and will not reply to the TestDelay.  A port
+                    // forward carries none once it is authorized.
+                    let probes_out_max = if fast {
+                        PRIVATE_PROBES_OUT_MAX
+                    } else {
+                        1
+                    };
+                    if conn.probes_out.len() < probes_out_max
+                        && !(conn.port_forward_socket.is_some() && conn.authorized)
+                    {
+                        conn.probes_out.push_back(Instant::now());
                         let mut msg_out = Message::new();
                         msg_out.set_test_delay(TestDelay{
                             last_delay: conn.network_delay,
@@ -1237,9 +1265,9 @@ impl Connection {
                         });
                         conn.send(msg_out.into()).await;
                     }
-                    if conn.is_authed_remote_conn() || conn.view_camera {
-                        if let Some(last_test_delay) = conn.last_test_delay {
-                            video_service::VIDEO_QOS.lock().unwrap().user_delay_response_elapsed(id, last_test_delay.elapsed().as_millis());
+                    if reads_queue {
+                        if let Some(oldest) = conn.probes_out.front() {
+                            video_service::VIDEO_QOS.lock().unwrap().user_delay_response_elapsed(id, oldest.elapsed().as_millis());
                         }
                     }
                 }
@@ -3267,9 +3295,10 @@ impl Connection {
                 msg_out.set_test_delay(t);
                 self.inner.send(msg_out.into());
             } else {
-                if let Some(tm) = self.last_test_delay {
-                    self.last_test_delay = None;
-                    let new_delay = tm.elapsed().as_millis() as u32;
+                // The viewer answers each probe as it receives it, on one stream:
+                // the replies come back in the order the probes went out.
+                if let Some(sent) = self.probes_out.pop_front() {
+                    let new_delay = sent.elapsed().as_millis() as u32;
                     video_service::VIDEO_QOS
                         .lock()
                         .unwrap()
@@ -6039,6 +6068,12 @@ impl Connection {
             return id.conn_type() == AuthConnType::Remote;
         }
         false
+    }
+
+    // A remote desktop or camera connection: the only ones whose queue the video
+    // controller reads.
+    fn is_video_viewer(&self) -> bool {
+        self.is_authed_remote_conn() || self.view_camera
     }
 
     fn is_authed_view_camera_conn(&self) -> bool {

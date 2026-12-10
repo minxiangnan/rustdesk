@@ -36,7 +36,7 @@ fn stable_path_change_recovers_without_reconnecting() {
                 qos.user_network_delay(1, delay);
                 let bitrate = (6000.0 * qos.ratio()) as u32;
                 qos.store_bitrate(bitrate);
-                qos.update_display_data("baseline", qos.fps() as usize);
+                qos.update_display_data("baseline", qos.fps() as usize, 0);
             };
             for _ in 0..90 {
                 second(&mut qos, 10);

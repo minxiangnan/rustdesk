@@ -1932,11 +1932,23 @@ impl<T: InvokeUiSession> Interface for Session<T> {
 
     async fn handle_test_delay(&self, t: TestDelay, peer: &mut Stream) {
         if !t.from_client {
-            self.update_quality_status(QualityStatus {
-                delay: Some(t.last_delay as _),
-                target_bitrate: Some(t.target_bitrate as _),
-                ..Default::default()
-            });
+            // Every probe is answered at once.  The numbers on screen move a few
+            // times a second at most: a private session is asked twenty, and a
+            // delay that changes with every reply only flickers.
+            static SHOWN_AT: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(0);
+            let now = hbb_common::get_time();
+            let last = SHOWN_AT.load(Ordering::Relaxed);
+            if now.saturating_sub(last) >= 250
+                && SHOWN_AT
+                    .compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed)
+                    .is_ok()
+            {
+                self.update_quality_status(QualityStatus {
+                    delay: Some(t.last_delay as _),
+                    target_bitrate: Some(t.target_bitrate as _),
+                    ..Default::default()
+                });
+            }
             handle_test_delay(t, peer).await;
         }
     }

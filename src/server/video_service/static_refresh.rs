@@ -65,6 +65,8 @@ fn max_repeat_frames(codec: CodecFormat, quality: f32, backend: HardwareBackend)
 #[derive(Debug)]
 pub(super) struct FrameEncodeResult {
     pub(super) send_conn_ids: HashSet<i32>,
+    // What the frames weighed: the video controller reads the rate the stream ran at.
+    pub(super) sent_bytes: usize,
     pub(super) vpx_no_output: bool,
 }
 
@@ -85,6 +87,7 @@ pub(super) struct StaticRefresh<'a> {
     repeat_no_outputs: usize,
     repeat_failures: usize,
     source_ready: bool,
+    sent_bytes: usize,
     #[cfg(all(windows, feature = "vram"))]
     has_texture: bool,
 }
@@ -138,9 +141,14 @@ impl<'a> StaticRefresh<'a> {
             repeat_no_outputs: 0,
             repeat_failures: 0,
             source_ready: false,
+            sent_bytes: 0,
             #[cfg(all(windows, feature = "vram"))]
             has_texture: false,
         }
+    }
+
+    pub(super) fn take_sent_bytes(&mut self) -> usize {
+        std::mem::take(&mut self.sent_bytes)
     }
 
     pub(super) fn on_frame(&mut self, _frame: &EncodeInput) {
@@ -276,6 +284,7 @@ impl<'a> StaticRefresh<'a> {
             self.repeat_output_counter += 1;
             self.repeat_failures = 0;
             vf.display = self.display_idx as _;
+            self.sent_bytes += super::encoded_bytes(&vf);
             let mut msg = Message::new();
             msg.set_video_frame(vf);
             self.recorder
