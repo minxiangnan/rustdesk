@@ -1226,7 +1226,7 @@ jobs:
             # Every nested binary needs a signature of its own before the bundle
             # is sealed, and which ones the build leaves unsigned differs by
             # architecture: the seal fails on an unsigned one.
-            find "$app/Contents/MacOS" -type f -perm +111 -exec codesign --force --sign - --options runtime {} \;
+            find "$app/Contents/MacOS" -type f -perm +111 -exec codesign --force --sign - --options runtime {} \; || true
             codesign --force --sign - --options runtime --entitlements "$plist" "$app"
             codesign --verify --deep --strict "$app"
             "$app/Contents/MacOS/RustDesk" --version
