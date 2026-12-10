@@ -83,7 +83,10 @@ fn call_appkit<T>(body: impl FnOnce() -> Result<T, arboard::Error>) -> Result<T,
     }
 }
 
-#[cfg(not(all(feature = "unix-file-copy-paste", target_os = "macos")))]
+#[cfg(all(
+    not(all(feature = "unix-file-copy-paste", target_os = "macos")),
+    not(target_os = "android")
+))]
 fn call_appkit<T>(body: impl FnOnce() -> Result<T, arboard::Error>) -> Result<T, arboard::Error> {
     body()
 }
