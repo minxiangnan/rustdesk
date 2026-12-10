@@ -622,7 +622,8 @@ fn encoder_pipeline_fill_does_not_disable_the_encoder_on_macos() {
     let disabled_after_fill = usize::from(!cfg!(target_os = "macos"));
     assert_eq!(state.borrow().disabled, disabled_after_fill);
 
-    // An encoder that has been silent for a whole second is failing for real.
+    // The counter starts again. A second of silence makes the failures count
+    // on every platform, and the third one disables the encoder once.
     state.borrow_mut().disabled = 0;
     let mut failures = 0;
     let mut last_output = Instant::now() - HW_ENCODER_SILENCE_LIMIT;
@@ -642,5 +643,5 @@ fn encoder_pipeline_fill_does_not_disable_the_encoder_on_macos() {
             1,
         );
     }
-    assert_eq!(state.borrow().disabled, disabled_after_fill + 1);
+    assert_eq!(state.borrow().disabled, 1);
 }
