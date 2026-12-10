@@ -1,0 +1,176 @@
+From 8d925792ef3f3b8291d56b8fea82d626d265f5c3 Mon Sep 17 00:00:00 2001
+From: minxiangnan <minxiangnan@qq.com>
+Date: Wed, 9 Dec 2026 11:21:09 +0800
+Subject: [PATCH] videotoolbox: update the data rate limit with the bitrate
+
+AverageBitRate is a hint VideoToolbox may ignore. Asked for 700 kbps, a
+HEVC session encoding noisy screen content went on sending 8-10 Mbps, so
+lowering the bitrate never drained the queue in front of it and the delay
+stayed high. DataRateLimits is the ceiling it keeps, and FFmpeg sets it
+from rc_max_rate, but only when the session is created: a later change of
+rc_max_rate was not passed on.
+
+Move the DataRateLimits setup into a helper and call it from
+update_config, on the frame after rc_max_rate changes, the same way the
+bit rate is updated there.
+
+Under that ceiling the encoder drops the frames it cannot afford, and
+calls back for them without a sample buffer. Release their node there,
+which the callback returned without doing.
+---
+ libavcodec/videotoolboxenc.c | 102 +++++++++++++++++++++--------------
+ 1 file changed, 62 insertions(+), 40 deletions(-)
+
+diff --git a/libavcodec/videotoolboxenc.c b/libavcodec/videotoolboxenc.c
+index c349f0d..5abe639 100644
+--- a/libavcodec/videotoolboxenc.c
++++ b/libavcodec/videotoolboxenc.c
+@@ -281,6 +281,7 @@ typedef struct VTEncContext {
+     int max_ref_frames;
+ 
+     int last_bit_rate;
++    int last_max_rate;
+ } VTEncContext;
+ 
+ static void vtenc_free_buf_node(BufNode *info)
+@@ -752,6 +753,8 @@ static void vtenc_output_callback(
+     }
+ 
+     if (!sample_buffer) {
++        // A frame the rate limiter dropped. Nobody else holds this node any more.
++        vtenc_free_buf_node(info);
+         return;
+     }
+ 
+@@ -1160,6 +1163,53 @@ static int set_encoder_int_property_or_log(AVCodecContext* avctx,
+     return 0;
+ }
+ 
++// The ceiling the encoder actually keeps. AverageBitRate alone is a hint: asked
++// for 700 kbps, a HEVC session went on sending 8-10 Mbps of noisy screen content.
++static int vtenc_set_data_rate_limits(VTEncContext *vtctx, int64_t max_rate)
++{
++    int64_t      bytes_per_second_value = max_rate >> 3;
++    int64_t      one_second_value = 1;
++    CFNumberRef  bytes_per_second;
++    CFNumberRef  one_second;
++    CFArrayRef   data_rate_limits;
++    void        *nums[2];
++    int          status;
++
++    bytes_per_second = CFNumberCreate(kCFAllocatorDefault,
++                                      kCFNumberSInt64Type,
++                                      &bytes_per_second_value);
++    if (!bytes_per_second)
++        return AVERROR(ENOMEM);
++
++    one_second = CFNumberCreate(kCFAllocatorDefault,
++                                kCFNumberSInt64Type,
++                                &one_second_value);
++    if (!one_second) {
++        CFRelease(bytes_per_second);
++        return AVERROR(ENOMEM);
++    }
++
++    nums[0] = (void *)bytes_per_second;
++    nums[1] = (void *)one_second;
++    data_rate_limits = CFArrayCreate(kCFAllocatorDefault,
++                                     (const void **)nums,
++                                     2,
++                                     &kCFTypeArrayCallBacks);
++
++    CFRelease(bytes_per_second);
++    CFRelease(one_second);
++
++    if (!data_rate_limits)
++        return AVERROR(ENOMEM);
++
++    status = VTSessionSetProperty(vtctx->session,
++                                  kVTCompressionPropertyKey_DataRateLimits,
++                                  data_rate_limits);
++    CFRelease(data_rate_limits);
++
++    return status;
++}
++
+ static int vtenc_create_encoder(AVCodecContext   *avctx,
+                                 CMVideoCodecType codec_type,
+                                 CFStringRef      profile_level,
+@@ -1175,14 +1225,9 @@ static int vtenc_create_encoder(AVCodecContext   *avctx,
+     Float32      quality = avctx->global_quality / FF_QP2LAMBDA;
+     CFNumberRef  bit_rate_num;
+     CFNumberRef  quality_num;
+-    CFNumberRef  bytes_per_second;
+-    CFNumberRef  one_second;
+-    CFArrayRef   data_rate_limits;
+-    int64_t      bytes_per_second_value = 0;
+-    int64_t      one_second_value = 0;
+-    void         *nums[2];
+ 
+     vtctx->last_bit_rate = bit_rate;
++    vtctx->last_max_rate = max_rate;
+     int status = VTCompressionSessionCreate(kCFAllocatorDefault,
+                                             avctx->width,
+                                             avctx->height,
+@@ -1285,40 +1330,7 @@ static int vtenc_create_encoder(AVCodecContext   *avctx,
+ 
+     if ((vtctx->codec_id == AV_CODEC_ID_H264 || vtctx->codec_id == AV_CODEC_ID_HEVC)
+             && max_rate > 0) {
+-        bytes_per_second_value = max_rate >> 3;
+-        bytes_per_second = CFNumberCreate(kCFAllocatorDefault,
+-                                          kCFNumberSInt64Type,
+-                                          &bytes_per_second_value);
+-        if (!bytes_per_second) {
+-            return AVERROR(ENOMEM);
+-        }
+-        one_second_value = 1;
+-        one_second = CFNumberCreate(kCFAllocatorDefault,
+-                                    kCFNumberSInt64Type,
+-                                    &one_second_value);
+-        if (!one_second) {
+-            CFRelease(bytes_per_second);
+-            return AVERROR(ENOMEM);
+-        }
+-        nums[0] = (void *)bytes_per_second;
+-        nums[1] = (void *)one_second;
+-        data_rate_limits = CFArrayCreate(kCFAllocatorDefault,
+-                                         (const void **)nums,
+-                                         2,
+-                                         &kCFTypeArrayCallBacks);
+-
+-        if (!data_rate_limits) {
+-            CFRelease(bytes_per_second);
+-            CFRelease(one_second);
+-            return AVERROR(ENOMEM);
+-        }
+-        status = VTSessionSetProperty(vtctx->session,
+-                                      kVTCompressionPropertyKey_DataRateLimits,
+-                                      data_rate_limits);
+-
+-        CFRelease(bytes_per_second);
+-        CFRelease(one_second);
+-        CFRelease(data_rate_limits);
++        status = vtenc_set_data_rate_limits(vtctx, max_rate);
+ 
+         if (status) {
+             av_log(avctx, AV_LOG_ERROR, "Error setting max bitrate property: %d\n", status);
+@@ -2673,6 +2685,16 @@ static void update_config(AVCodecContext *avctx)
+ 
+             CFRelease(bit_rate_num);
+         }
++        if ((vtctx->codec_id == AV_CODEC_ID_H264 || vtctx->codec_id == AV_CODEC_ID_HEVC)
++                && avctx->rc_max_rate > 0
++                && avctx->rc_max_rate != vtctx->last_max_rate) {
++            av_log(avctx, AV_LOG_INFO, "Setting max rate to %lld\n", (long long)avctx->rc_max_rate);
++            vtctx->last_max_rate = avctx->rc_max_rate;
++            int status = vtenc_set_data_rate_limits(vtctx, avctx->rc_max_rate);
++            if (status) {
++                av_log(avctx, AV_LOG_ERROR, "Error setting max bitrate property: %d\n", status);
++            }
++        }
+     }
+ }
+ 
+-- 
+2.54.0 (Apple Git-157)
+
