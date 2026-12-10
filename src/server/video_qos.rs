@@ -82,9 +82,12 @@ private session:
     That reading is low whenever the encoder sends in bursts, as VideoToolbox does
     within the second its rate limit spans, at every key frame and on the frame
     after its rate limit is raised: the steepest rise of the queue shows a burst,
-    not the stream.  A second of a moving picture that passes without one bad
-    reply is the other end of what is known: the link carried what the stream sent
-    in it.  When the bitrate has gone up since, or the stream now sends half again
+    not the stream.  A scroll frame that has already landed is flat on the latest
+    reply.  The steep pair is still that frame, and a reading under the minimum
+    is not the level: taking it pins the picture there for the hold, and the
+    next scroll smears.  A second of a moving picture that passes
+    without one bad reply is the other end of what is known: the link carried what
+    the stream sent in it.  When the bitrate has gone up since, or the stream now sends half again
     more than it did then, the level is held at the mean of the two rates, and
     the bitrate never lands above nine tenths of that.  At the same bitrate and
     the same rate the second says nothing: the link may have got worse since.  A
@@ -1157,6 +1160,28 @@ impl VideoQoS {
             // just have been deep.
             None => from_clean,
         };
+        // A scroll frame that has already landed still shows a steep pair, and
+        // with a picture that was not filling the bitrate that pair reads as
+        // less than the minimum.  Taking it as the level pins the picture there
+        // for the hold, and the rest of the scroll smears.  The ratio still
+        // comes down, so a queue that is actually deep drains.  A step that is
+        // still adding delay is the link, and it does set the level.
+        let landed = match self.users.get(&id).and_then(|user| {
+            let mut latest = user.private.replies.iter().rev();
+            match (latest.next(), latest.next()) {
+                (Some((_, last)), Some((_, previous))) => {
+                    Some(last.saturating_sub(*previous) <= 10)
+                }
+                _ => None,
+            }
+        }) {
+            Some(landed) => landed,
+            None => false,
+        };
+        let level_estimate = match level_estimate {
+            Some(estimate) if landed && estimate < min && self.private_level.is_some() => None,
+            other => other,
+        };
         match level_estimate {
             Some(estimate) => match self.private_level {
                 None => {
@@ -2051,6 +2076,42 @@ mod tests {
                 asked: 0.3
             })
         );
+    }
+
+    #[test]
+    fn private_session_does_not_take_the_floor_as_the_level_when_a_scroll_frame_has_landed() {
+        let mut qos = private_qos();
+        qos.ratio = 0.46;
+        qos.private_level = Some(0.24);
+        qos.store_bitrate(9200);
+        // Under a third of the bitrate, then one frame 140 ms over the path,
+        // and the next reply no later.  The steep pair is the frame.  It must
+        // not be remembered as a link that can carry only the minimum.
+        qos.update_display_data("test", 0, 0);
+        qos.advance_ms(1000);
+        qos.user_network_delay(1, 20);
+        let bytes = (9200.0 * 0.315 * 1000.0 / 8.0) as usize;
+        qos.update_display_data("test", 60, bytes);
+        let mut clock = 1000;
+        for (at, delay) in [
+            (1020, 20),
+            (1070, 20),
+            (1120, 20),
+            (1170, 20),
+            (1320, 160),
+            (1470, 160),
+        ] {
+            qos.advance_ms(at - clock);
+            clock = at;
+            qos.user_network_delay(1, delay);
+        }
+        assert!(
+            close(qos.private_level.unwrap(), 0.24),
+            "{:?}",
+            qos.private_level
+        );
+        assert!(qos.ratio() > BR_MIN_HIGH_RESOLUTION, "{}", qos.ratio());
+        assert_eq!(qos.fps(), 60);
     }
 
     #[test]
