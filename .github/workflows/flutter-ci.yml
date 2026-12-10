@@ -33,6 +33,10 @@ jobs:
     permissions:
       contents: write
     uses: ./.github/workflows/flutter-build.yml
+    # The signing and update keys live in this repository's secrets.  A called
+    # workflow receives none of them unless they are passed, and without them
+    # the Android signing, the update metadata and the master release all fail.
+    secrets: inherit
     with:
       upload-artifact: false
       master-packages: ${{ github.ref == 'refs/heads/master' && github.repository == 'minxiangnan/rustdesk' }}

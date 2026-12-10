@@ -1223,6 +1223,10 @@ jobs:
             codesign -d --entitlements :- "$app" > "$plist"
             /usr/libexec/PlistBuddy -c 'Set :com.apple.security.cs.disable-library-validation true' "$plist" ||
               /usr/libexec/PlistBuddy -c 'Add :com.apple.security.cs.disable-library-validation bool true' "$plist"
+            # Every nested binary needs a signature of its own before the bundle
+            # is sealed, and which ones the build leaves unsigned differs by
+            # architecture: the seal fails on an unsigned one.
+            find "$app/Contents/MacOS" -type f -perm +111 -exec codesign --force --sign - --options runtime {} \;
             codesign --force --sign - --options runtime --entitlements "$plist" "$app"
             codesign --verify --deep --strict "$app"
             "$app/Contents/MacOS/RustDesk" --version
