@@ -113,6 +113,14 @@ pub const SEC30: Duration = Duration::from_secs(30);
 const RESTART_REMOTE_DEVICE_GRACE: Duration = Duration::from_secs(5 * 60);
 pub const VIDEO_QUEUE_SIZE: usize = 120;
 const MAX_DECODE_FAIL_COUNTER: usize = 3;
+// Pictures in a row that have to fail to decode before the controlled side is
+// asked for a key frame, and the least time between two such requests.  The
+// picture order count of a HEVC stream wraps every 2048 pictures and each wrap
+// costs the decoder one picture, which it goes on from by itself.  A key frame
+// for it would be the largest frame of the stream, every thirty-four seconds at
+// 60 fps.  A stream that is really lost fails picture after picture.
+const REFRESH_AFTER_DECODE_FAILURES: usize = 3;
+const REFRESH_INTERVAL: Duration = Duration::from_millis(500);
 
 pub const LOGIN_MSG_PASSWORD_EMPTY: &str = "Empty Password";
 pub const LOGIN_MSG_PASSWORD_WRONG: &str = "Wrong Password";
@@ -4081,6 +4089,13 @@ pub fn start_video_thread<F, T>(
         let mut count = 0;
         let mut duration = std::time::Duration::ZERO;
         let mut skip_beginning = 0;
+        let mut decode_failures = 0;
+        let mut refresh_requested_at: Option<Instant> = None;
+        // Whether a key frame has come in since the pictures now failing began
+        // to.  Three in a row without one are a lost stream, which is no sign of
+        // a decoder that cannot decode: the controlled side is asked for a key
+        // frame and the decoder answers for the pictures that fail after it.
+        let mut key_frame_came = true;
         loop {
             if let Ok(data) = video_receiver.recv() {
                 match data {
@@ -4122,8 +4137,13 @@ pub fn start_video_thread<F, T>(
                             let mut pixelbuffer = true;
                             let mut tmp_chroma = None;
                             let format_changed = handler.decoder.format() != format;
+                            if io_loop::Remote::<T>::contains_key_frame(&vf) {
+                                key_frame_came = true;
+                                handler.fail_counter = 0;
+                            }
                             match handler.handle_frame(vf, &mut pixelbuffer, &mut tmp_chroma) {
                                 Ok(true) => {
+                                    decode_failures = 0;
                                     video_callback(
                                         display,
                                         &mut handler.rgb,
@@ -4159,18 +4179,36 @@ pub fn start_video_thread<F, T>(
                                     // 3. If the error does not occur. Switch from A to display B. The error occurs.
                                     //
                                     // to-do: fix the error
-                                    log::error!("handle video frame error, {}", e);
-                                    session.refresh_video(display as _);
+                                    hbb_common::throttled_log!(
+                                        REFRESH_INTERVAL,
+                                        error,
+                                        "handle video frame error, {}",
+                                        e
+                                    );
+                                    decode_failures += 1;
+                                    if decode_failures == 1 {
+                                        key_frame_came = false;
+                                    }
+                                    let may_request = refresh_requested_at
+                                        .map_or(true, |at| at.elapsed() >= REFRESH_INTERVAL);
+                                    if decode_failures >= REFRESH_AFTER_DECODE_FAILURES
+                                        && may_request
+                                    {
+                                        refresh_requested_at = Some(Instant::now());
+                                        session.refresh_video(display as _);
+                                    }
                                 }
                                 _ => {}
                             }
                         }
 
+                        let stream_lost =
+                            decode_failures >= REFRESH_AFTER_DECODE_FAILURES && !key_frame_came;
                         // check invalid decoders
                         let mut should_update_supported = false;
                         if let Some(handler) = video_handler.as_mut() {
                             if !handler.decoder.valid()
-                                || handler.fail_counter >= MAX_DECODE_FAIL_COUNTER
+                                || (handler.fail_counter >= MAX_DECODE_FAIL_COUNTER && !stream_lost)
                             {
                                 let mut lc = session.lc.write().unwrap();
                                 let format = handler.decoder.format();
@@ -4188,6 +4226,7 @@ pub fn start_video_thread<F, T>(
                         }
                     }
                     MediaData::Reset => {
+                        decode_failures = 0;
                         if let Some(handler) = video_handler.as_mut() {
                             handler.reset(None);
                         }
