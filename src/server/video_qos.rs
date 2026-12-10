@@ -1297,10 +1297,21 @@ impl VideoQoS {
                 // place: a burst's own replies make the second they fall in
                 // unclean, and that is the second the cut for it comes in.
                 if clean {
+                    let carried = self.ratio * self.sent_share();
                     self.private_clean = Some(CleanSecond {
-                        sent: self.ratio * self.sent_share(),
+                        sent: carried,
                         asked: self.ratio,
                     });
+                    // A second the queue did not complain about is a rate the
+                    // link carried.  Remembering only the floor, while the
+                    // picture has since been sent faster without a bad reply,
+                    // makes the next scroll look like the link can do no more
+                    // than the minimum.
+                    if let Some(level) = self.private_level {
+                        if carried > level {
+                            self.private_level = Some(carried);
+                        }
+                    }
                 }
             }
         }
@@ -2040,6 +2051,29 @@ mod tests {
                 asked: 0.3
             })
         );
+    }
+
+    #[test]
+    fn private_session_raises_the_level_when_a_faster_second_stays_clean() {
+        let mut qos = private_qos();
+        qos.private_level = Some(BR_MIN_HIGH_RESOLUTION);
+        qos.private_probe_after = Some(qos.now());
+        qos.ratio = BR_MIN_HIGH_RESOLUTION;
+        qos.store_bitrate((qos.ratio * 20_000.0) as u32);
+        qos.update_display_data("test", 0, 0);
+        for _ in 0..4 {
+            qos.advance_ms(1000);
+            qos.user_network_delay(1, 20);
+            let bytes = (qos.ratio * 20_000.0 * 125.0) as usize;
+            qos.update_display_data("test", 60, bytes);
+            qos.store_bitrate((qos.ratio * 20_000.0) as u32);
+        }
+        let level = qos.private_level.unwrap();
+        assert!(
+            level > BR_MIN_HIGH_RESOLUTION * 1.2,
+            "a second sent faster than the floor, with no bad reply, raises the level: {level}"
+        );
+        assert!(qos.ratio() > BR_MIN_HIGH_RESOLUTION, "{}", qos.ratio());
     }
 
     #[test]
