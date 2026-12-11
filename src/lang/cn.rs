@@ -859,5 +859,15 @@ pub static ref T: std::collections::HashMap<&'static str, &'static str> =
         ("Status unknown", "状态未知"),
         ("Connect by ID", "按 ID 连接"),
         ("Confirm sign-in", "确认登录"),
+        ("Session speed test", "会话测速"),
+        ("Scroll the remote desktop for eight seconds.", "请在远程桌面持续滚动 8 秒，结束后将显示结果。"),
+        ("Receive rate", "平均接收速率"),
+        ("Decoded frames", "平均解码帧率"),
+        ("Peak round trip", "最高采样往返延迟"),
+        ("Insufficient samples. Test again on one active display.", "样本不足，请选中一个正在显示的屏幕重测。"),
+        ("Scroll the remote desktop and test again.", "本次画面变化较少，请边滚动边重测。"),
+        ("Lower the remote resolution and test the latency again.", "建议降低远端分辨率，再测往返延迟。"),
+        ("Try automatic codec selection and a lower remote resolution.", "建议将编码设为自动，并尝试降低远端分辨率。"),
+        ("Keep the current resolution and codec.", "建议保留当前分辨率和编码。"),
     ].iter().cloned().collect();
 }

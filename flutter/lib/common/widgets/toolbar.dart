@@ -10,6 +10,7 @@ import 'package:flutter_hbb/common/widgets/login.dart';
 import 'package:flutter_hbb/consts.dart';
 import 'package:flutter_hbb/desktop/widgets/remote_toolbar.dart';
 import 'package:flutter_hbb/models/model.dart';
+import 'package:flutter_hbb/models/session_speed_test.dart';
 import 'package:flutter_hbb/models/platform_model.dart';
 import 'package:flutter_hbb/models/shortcut_model.dart';
 import 'package:flutter_hbb/utils/multi_window_manager.dart';
@@ -445,6 +446,28 @@ void showWaylandKeyboardInputWarningDialog(
   unawaited(dialogFuture.whenComplete(() => dialogClosed = true));
 }
 
+Future<void> _testSessionSpeed(FFI ffi) async {
+  final model = ffi.qualityMonitorModel;
+  final test = SessionSpeedTest();
+  model.speedTest = test;
+  showToast(translate('Scroll the remote desktop for eight seconds.'));
+  await Future.delayed(const Duration(seconds: 8));
+  if (model.speedTest != test || ffi.closed) return;
+  model.speedTest = null;
+  await ffi.dialogManager.show((setState, close, context) => CustomAlertDialog(
+    title: Text(translate('Session speed test')),
+    content: Column(mainAxisSize: MainAxisSize.min, crossAxisAlignment: CrossAxisAlignment.start, children: [
+      Text('${translate('Receive rate')}  ${test.mbps.toStringAsFixed(2)} Mbps'),
+      Text('${translate('Decoded frames')}  ${test.fps.toStringAsFixed(1)} FPS'),
+      Text('${translate('Peak round trip')}  ${test.peakRtt > 0 ? '${test.peakRtt} ms' : '—'}'),
+      const SizedBox(height: 12),
+      Text(translate(test.advice)),
+    ]),
+    actions: [dialogButton('Close', onPressed: () => close())],
+    onCancel: () => close(),
+  ));
+}
+
 List<TTextMenu> toolbarControls(BuildContext context, String id, FFI ffi) {
   final ffiModel = ffi.ffiModel;
   final pi = ffiModel.pi;
@@ -465,6 +488,12 @@ List<TTextMenu> toolbarControls(BuildContext context, String id, FFI ffi) {
   }
 
   List<TTextMenu> v = [];
+  if (isDefaultConn && privateNetworkEnabled) {
+    v.add(TTextMenu(
+      child: Text(translate('Session speed test')),
+      onPressed: () => _testSessionSpeed(ffi),
+    ));
+  }
   // elevation
   if (isDefaultConn &&
       perms['keyboard'] != false &&

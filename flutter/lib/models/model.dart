@@ -42,6 +42,7 @@ import '../common.dart';
 import '../utils/image.dart' as img;
 import '../common/widgets/dialog.dart';
 import 'input_model.dart';
+import 'session_speed_test.dart';
 import 'platform_model.dart';
 import 'package:flutter_hbb/utils/scale.dart';
 
@@ -344,6 +345,7 @@ class FfiModel with ChangeNotifier {
       } else if (name == 'sync_platform_additions') {
         handlePlatformAdditions(evt, sessionId, peerId);
       } else if (name == 'connection_ready') {
+        parent.target?.qualityMonitorModel.speedTest = null;
         setConnectionType(peerId, evt['secure'] == 'true',
             evt['direct'] == 'true', evt['stream_type'] ?? '');
         resetRestartReconnectState();
@@ -3934,6 +3936,7 @@ class QualityMonitorModel with ChangeNotifier {
   QualityMonitorModel(this.parent);
   var _show = false;
   final _data = QualityMonitorData();
+  SessionSpeedTest? speedTest;
 
   bool get show => _show;
   QualityMonitorData get data => _data;
@@ -3970,6 +3973,7 @@ class QualityMonitorModel with ChangeNotifier {
         final pi = parent.target?.ffiModel.pi;
         if (pi != null) {
           final currentDisplay = pi.currentDisplay;
+          speedTest?.recordVideo(evt['speed'], fps[currentDisplay.toString()]);
           if (currentDisplay != kAllDisplayValue) {
             final fps2 = fps[currentDisplay.toString()];
             if (fps2 != null) {
@@ -3987,6 +3991,7 @@ class QualityMonitorModel with ChangeNotifier {
         }
       }
       if (evt.containsKey('delay') && (evt['delay'] as String).isNotEmpty) {
+        speedTest?.recordDelay(evt['delay']);
         _data.delay = evt['delay'];
       }
       if (evt.containsKey('target_bitrate') &&
@@ -4427,6 +4432,7 @@ class FFI {
   /// Close the remote session.
   Future<void> close({bool closeSession = true}) async {
     closed = true;
+    qualityMonitorModel.speedTest = null;
     if (isWeb) {
       platformFFI.clearVideoFrameCallback();
     }
