@@ -658,6 +658,14 @@ pub fn is_installed_lower_version() -> bool {
     return false;
     #[cfg(windows)]
     {
+        // The card offers to install this build over the older installation.
+        // Running from the installation directory there is no separate copy to
+        // install from: the installer would remove the directory it has to copy
+        // from. Such an installation cannot be upgraded by itself, so the offer
+        // is not made.
+        if crate::platform::windows::is_cur_exe_the_installed() {
+            return false;
+        }
         let b = crate::platform::windows::get_reg("BuildDate");
         return crate::BUILD_DATE.cmp(&b).is_gt();
     }

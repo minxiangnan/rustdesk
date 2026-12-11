@@ -1523,6 +1523,64 @@ pub fn copy_raw_cmd(src_raw: &str, _raw: &str, _path: &str) -> ResultType<String
     return Ok(main_raw);
 }
 
+fn normalized_windows_path(path: &Path) -> String {
+    let mut value = path.to_string_lossy().replace('/', "\\").to_lowercase();
+    while value.len() > 1 && value.ends_with('\\') {
+        value.pop();
+    }
+    value
+}
+
+/// True when copying `source_dir` into `install_path` would read the files the
+/// install is about to remove, or would copy the directory into itself.
+/// `install_me` deletes the install directory before it copies the payload
+/// from the directory of the running executable, so an update started from the
+/// installation directory removes the payload and then copies nothing.
+fn install_paths_overlap(source_dir: &Path, install_path: &str) -> bool {
+    let source = normalized_windows_path(source_dir);
+    let install = normalized_windows_path(Path::new(install_path));
+    if source.is_empty() || install.is_empty() {
+        return false;
+    }
+    source == install
+        || source.starts_with(&format!("{install}\\"))
+        || install.starts_with(&format!("{source}\\"))
+}
+
+/// The files an installation cannot start without. `data\app.so` holds the
+/// Flutter AOT snapshot: without it the engine reports "Unable to start engine
+/// without AOT data" and the app opens no window at all.
+fn install_payload_files(app_name: &str) -> Vec<String> {
+    let mut files = vec![format!("{app_name}.exe")];
+    if cfg!(feature = "flutter") {
+        files.push("librustdesk.dll".to_owned());
+        files.push("data\\app.so".to_owned());
+    }
+    files
+}
+
+fn missing_files_in(dir: &Path, relatives: &[String]) -> Vec<String> {
+    relatives
+        .iter()
+        .filter(|relative| !dir.join(relative).is_file())
+        .cloned()
+        .collect()
+}
+
+fn missing_install_payload(install_path: &str, app_name: &str) -> Vec<String> {
+    missing_files_in(Path::new(install_path), &install_payload_files(app_name))
+}
+
+/// The source is an extracted package, so it carries the payload under the
+/// package's own executable name rather than the installed one.
+fn missing_update_source_payload(source_dir: &Path) -> Vec<String> {
+    if !cfg!(feature = "flutter") {
+        return Vec::new();
+    }
+    let relatives = ["librustdesk.dll".to_owned(), "data\\app.so".to_owned()];
+    missing_files_in(source_dir, &relatives)
+}
+
 pub fn copy_exe_cmd(src_exe: &str, exe: &str, path: &str) -> ResultType<String> {
     let main_exe = copy_raw_cmd(src_exe, exe, path)?;
     Ok(format!(
@@ -1699,6 +1757,21 @@ pub fn install_me(options: &str, path: String, silent: bool, debug: bool) -> Res
         .to_str()
         .ok_or_else(|| anyhow!("Current executable path is not valid Unicode"))?
         .to_owned();
+    // The script below removes the installation directory before it copies the
+    // payload from the directory of this executable. Installing from inside
+    // that directory therefore deletes the payload and copies nothing back,
+    // which leaves an installation without `data\app.so` that cannot open a
+    // window. Refuse instead of destroying a working installation.
+    let source_dir = current_exe
+        .parent()
+        .ok_or_else(|| anyhow!("Current executable has no parent directory"))?;
+    if install_paths_overlap(source_dir, &path) {
+        bail!(
+            "Refusing to install from {}: the installer removes {} before copying the payload into it. Start the update from the downloaded package.",
+            source_dir.display(),
+            path
+        );
+    }
     for value in [&path, &exe, &cur_exe] {
         validate_install_value(value)?;
     }
@@ -1859,6 +1932,16 @@ copy /Y \"{tmp_path}\\Uninstall {app_name}.lnk\" \"{path}\\\"
         debug,
         "install",
     )?;
+    // The elevated script reports success even when a command inside it failed,
+    // so the result is checked on the files the installation needs to start.
+    let missing = missing_install_payload(&path, &app_name);
+    if !missing.is_empty() {
+        bail!(
+            "Installation is incomplete, {} is missing: {}",
+            path,
+            missing.join(", ")
+        );
+    }
     run_after_run_cmds(silent);
     Ok(())
 }
@@ -3555,6 +3638,28 @@ pub fn update_me(debug: bool) -> ResultType<()> {
     if !is_installed {
         bail!("{} is not installed.", &app_name);
     }
+    // The payload is copied from the directory of this executable, and the
+    // script below stops the service and kills every running instance first.
+    // An update that cannot deliver the payload has to fail before it takes the
+    // running installation down.
+    let source_dir = Path::new(&src_exe)
+        .parent()
+        .ok_or_else(|| anyhow!("Update source has no parent directory"))?
+        .to_path_buf();
+    if install_paths_overlap(&source_dir, &path) {
+        bail!(
+            "Refusing to update from the installation directory {}.",
+            path
+        );
+    }
+    let missing_source = missing_update_source_payload(&source_dir);
+    if !missing_source.is_empty() {
+        bail!(
+            "The update package in {} is incomplete, missing: {}",
+            source_dir.display(),
+            missing_source.join(", ")
+        );
+    }
     let is_msi = is_msi_installed().ok();
     let reg_msi_key = get_reg_msi_key(&subkey, is_msi)?;
 
@@ -3774,6 +3879,16 @@ taskkill /F /IM {app_name}.exe{filter}
     run_cmds(cmds, debug, "update")?;
 
     std::thread::sleep(std::time::Duration::from_millis(2000));
+    // The elevated script reports success even when a command inside it failed,
+    // so the result is checked on the files the installation needs to start.
+    let missing = missing_install_payload(&path, &app_name);
+    if !missing.is_empty() {
+        bail!(
+            "Update is incomplete, {} is missing: {}",
+            path,
+            missing.join(", ")
+        );
+    }
     log::info!("Update completed.");
 
     Ok(())
@@ -5113,5 +5228,97 @@ ProcessId=10136
             arg,
         );
         assert_eq!(pids.len(), 0);
+    }
+
+    #[test]
+    fn install_refuses_a_source_that_overlaps_the_install_path() {
+        assert!(install_paths_overlap(
+            Path::new(r"C:\Program Files\RustDesk"),
+            r"C:\Program Files\RustDesk"
+        ));
+        // Case and separator differences must not hide the overlap.
+        assert!(install_paths_overlap(
+            Path::new(r"c:/program files/rustdesk/"),
+            r"C:\Program Files\RustDesk"
+        ));
+        assert!(install_paths_overlap(
+            Path::new(r"C:\Program Files\RustDesk\data"),
+            r"C:\Program Files\RustDesk"
+        ));
+        assert!(install_paths_overlap(
+            Path::new(r"C:\Program Files"),
+            r"C:\Program Files\RustDesk"
+        ));
+        // An extracted package elsewhere is the supported source.
+        assert!(!install_paths_overlap(
+            Path::new(r"C:\Users\user\AppData\Local\rustdesk"),
+            r"C:\Program Files\RustDesk"
+        ));
+        // A directory whose name merely starts with the install path is not inside it.
+        assert!(!install_paths_overlap(
+            Path::new(r"C:\Program Files\RustDeskPortable"),
+            r"C:\Program Files\RustDesk"
+        ));
+    }
+
+    #[test]
+    fn install_payload_reports_the_files_an_install_cannot_start_without() {
+        let root = std::env::temp_dir().join(format!(
+            "rustdesk-install-payload-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let install = root.join("install");
+        fs::create_dir_all(install.join("data")).unwrap();
+        let install_path = install.to_str().unwrap().to_owned();
+
+        let expected = install_payload_files("RustDesk");
+        assert_eq!(expected[0], "RustDesk.exe");
+        let missing = missing_install_payload(&install_path, "RustDesk");
+        assert_eq!(missing, expected, "an empty installation misses everything");
+
+        for relative in &expected {
+            fs::write(install.join(relative), b"payload").unwrap();
+        }
+        assert!(
+            missing_install_payload(&install_path, "RustDesk").is_empty(),
+            "a complete installation reports nothing missing"
+        );
+
+        if cfg!(feature = "flutter") {
+            // A directory is not a payload file.
+            fs::remove_file(install.join("data\\app.so")).unwrap();
+            fs::create_dir_all(install.join("data\\app.so")).unwrap();
+            assert_eq!(
+                missing_install_payload(&install_path, "RustDesk"),
+                vec!["data\\app.so".to_owned()]
+            );
+        }
+
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn update_source_payload_is_checked_where_the_package_is() {
+        let root = std::env::temp_dir().join(format!(
+            "rustdesk-update-source-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        fs::create_dir_all(root.join("data")).unwrap();
+
+        let expected = missing_update_source_payload(&root);
+        assert_eq!(expected, missing_update_source_payload(&root));
+        if cfg!(feature = "flutter") {
+            assert_eq!(
+                expected,
+                vec!["librustdesk.dll".to_owned(), "data\\app.so".to_owned()]
+            );
+            fs::write(root.join("librustdesk.dll"), b"payload").unwrap();
+            fs::write(root.join("data\\app.so"), b"payload").unwrap();
+            assert!(missing_update_source_payload(&root).is_empty());
+        } else {
+            assert!(expected.is_empty());
+        }
+
+        fs::remove_dir_all(&root).unwrap();
     }
 }
