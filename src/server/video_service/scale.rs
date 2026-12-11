@@ -1,5 +1,14 @@
 use scrap::{EncodeYuvFormat, Pixfmt};
 
+/// 4:2:0 needs even dimensions on both sides of the conversion. Crop up
+/// to two trailing source pixels when halving would produce an odd size.
+pub(super) fn half_size(w: usize, h: usize) -> Option<(usize, usize)> {
+    if w < 4 || h < 4 || w % 2 != 0 || h % 2 != 0 {
+        return None;
+    }
+    Some((w / 4 * 2, h / 4 * 2))
+}
+
 /// The layout the captured picture is converted at before it is halved: the
 /// format the encoder takes, at the size the capturer delivers, with the
 /// strides packed to the width.  Only the formats a hardware encoder takes are
@@ -33,8 +42,7 @@ pub(super) fn full_format(
 /// Halve a picture converted at `src_fmt` into the layout the encoder takes.
 /// Every output sample is the mean of the four under it, so a line of text
 /// keeps its weight instead of losing every other pixel to a point sample.
-/// The caller guarantees that `dst_fmt` is half of `src_fmt` in both
-/// directions; nothing is written where it is not.
+/// The destination must match the even half-size used to open the encoder.
 pub(super) fn halve(
     src: &[u8],
     src_fmt: &EncodeYuvFormat,
@@ -43,7 +51,7 @@ pub(super) fn halve(
 ) {
     let (sw, sh) = (src_fmt.w, src_fmt.h);
     let (dw, dh) = (dst_fmt.w, dst_fmt.h);
-    if dw * 2 != sw || dh * 2 != sh || dh < 2 || dw < 2 {
+    if half_size(sw, sh) != Some((dw, dh)) {
         return;
     }
     let (ss_y, ss_uv) = (src_fmt.stride[0], src_fmt.stride[1]);
@@ -181,8 +189,24 @@ mod tests {
     }
 
     #[test]
+    fn a_retina_height_halves_to_even_luma_and_complete_chroma_planes() {
+        assert_eq!(half_size(3600, 2338), Some((1800, 1168)));
+        let mut src_fmt = i420(4, 6);
+        src_fmt.pixfmt = Pixfmt::NV12;
+        src_fmt.stride[1] = 4;
+        let mut dst_fmt = i420(2, 2);
+        dst_fmt.pixfmt = Pixfmt::NV12;
+        dst_fmt.stride[1] = 2;
+        let mut src = vec![80; 36];
+        src[24..].copy_from_slice(&[20, 240].repeat(6));
+        let mut dst = Vec::new();
+        halve(&src, &src_fmt, &mut dst, &dst_fmt);
+        assert_eq!(dst, [80, 80, 80, 80, 20, 240]);
+    }
+
+    #[test]
     fn a_picture_that_is_not_twice_the_encoders_size_is_left_alone() {
-        let src_fmt = i420(6, 4);
+        let src_fmt = i420(8, 4);
         let dst_fmt = i420(2, 2);
         let src = vec![7u8; src_fmt.v + 4];
         let mut dst = Vec::new();

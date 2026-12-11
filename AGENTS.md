@@ -88,6 +88,13 @@ workspace member. `base::config::keys` re-exports the handful of keys
 
 ## macOS Signing
 
+**This is a hard rule, not a preference.** The signing of this app is frozen: do not
+re-sign an installed app, do not introduce another signing identity, and do not change
+what signs a release build. macOS ties Screen Recording, Accessibility and Input
+Monitoring to the cdhash of the app, so every change to the signature costs the owner a
+manual re-grant of those permissions on the Mac. If a change to the signature looks
+necessary, stop and tell the owner instead of making it.
+
 The app is ad-hoc signed. TCC ties Screen Recording, Accessibility and Input Monitoring
 to the cdhash of `Contents/MacOS/RustDesk`, so every re-sign of the app drops those
 permissions and the owner has to grant them again by hand. Treat the signature of the
@@ -106,9 +113,10 @@ installed app as final.
 * `codesign --verify --deep --strict` on the bundle reports `nested code is modified or
   invalid` after such an install, because the bundle's seal still describes the replaced
   file. The app launching and loading the new library is the check.
-* Do not change what signs release builds (`flutter/macos/Runner/Release.entitlements`
+* Never change what signs release builds (`flutter/macos/Runner/Release.entitlements`
   with `disable-library-validation`, `--options runtime`, in
-  `.github/workflows/flutter-build.yml`) without the owner's explicit approval.
+  `.github/workflows/flutter-build.yml`). The owner has ruled that the signing stays as
+  it is.
 
 ## Web (Flutter Web) Architecture
 

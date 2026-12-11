@@ -1428,9 +1428,9 @@ impl VideoQoS {
 
     // Called once a second with the rate the link is known to carry.
     fn private_update_scale(&mut self) {
-        let rate = self
-            .private_level
-            .map_or(self.ratio, |level| level.min(self.ratio));
+        // The initial bitrate is a conservative probe. Only a measured link
+        // limit is evidence that the full picture costs too much to send.
+        let Some(rate) = self.private_level else { return };
         if self.private_scale > 1 {
             self.private_scale_low = 0;
             self.private_scale_high = if rate >= PRIVATE_SCALE_UP {
@@ -1892,6 +1892,22 @@ mod tests {
         qos.set_support_changing_quality("test", true);
         qos.user_image_quality(1, 50 << 8);
         qos
+    }
+
+    #[test]
+    fn a_low_starting_bitrate_only_halves_the_picture_after_a_measured_limit() {
+        let mut qos = private_qos();
+        qos.private_level = None;
+        qos.ratio = PRIVATE_START_RATIO;
+        for _ in 0..PRIVATE_SCALE_SECONDS {
+            qos.private_update_scale();
+        }
+        assert_eq!(qos.private_scale(), 1);
+        qos.private_level = Some(0.2);
+        for _ in 0..PRIVATE_SCALE_SECONDS {
+            qos.private_update_scale();
+        }
+        assert_eq!(qos.private_scale(), 2);
     }
 
     fn close(a: f32, b: f32) -> bool {

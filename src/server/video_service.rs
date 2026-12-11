@@ -790,15 +790,16 @@ fn run(vs: VideoService) -> ResultType<()> {
     // pixels: the same rate then buys four times the bits for each of them, and
     // a scroll that smears at the full size stays sharp.  Only a packed picture
     // can be halved; a texture encoder takes the captured surface as it is.
-    let can_scale = vs.source.is_monitor()
+    let half_size = scale::half_size(c.width, c.height);
+    let can_scale = half_size.is_some() && vs.source.is_monitor()
         && !encoder_takes_a_texture(&c, last_portable_service_running, vs.source);
     let scale = if wanted_scale > 1 && can_scale && !scale_unsupported() {
         wanted_scale
     } else {
         1
     };
-    let (encode_width, encode_height) = if scale > 1 && c.width % 2 == 0 && c.height % 2 == 0 {
-        (c.width / scale, c.height / scale)
+    let (encode_width, encode_height) = if scale > 1 {
+        half_size.unwrap_or((c.width, c.height))
     } else {
         (c.width, c.height)
     };

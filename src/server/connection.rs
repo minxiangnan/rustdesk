@@ -2855,10 +2855,7 @@ impl Connection {
         use scrap::codec::{Encoder, EncodingUpdate::*};
         if let Some(o) = self.lr.clone().option.as_ref() {
             if let Some(q) = o.supported_decoding.clone().take() {
-                Encoder::update(Update(
-                    self.inner.id(),
-                    decoding_preference_for(crate::common::private_server_enabled(), q),
-                ));
+                Encoder::update(Update(self.inner.id(), q));
             } else {
                 Encoder::update(NewOnlyVP9(self.inner.id()));
             }
@@ -5127,7 +5124,7 @@ impl Connection {
         if let Some(q) = o.supported_decoding.clone().take() {
             scrap::codec::Encoder::update(scrap::codec::EncodingUpdate::Update(
                 self.inner.id(),
-                decoding_preference_for(crate::common::private_server_enabled(), q),
+                q,
             ));
         }
         if let Ok(q) = o.lock_after_session_end.enum_value() {
@@ -7482,26 +7479,6 @@ fn ip_whitelist_entries(option: &str) -> Vec<String> {
         .collect()
 }
 
-// A viewer that can decode H264 or H265 gets this host's hardware encoder even when its
-// saved preference names a software codec, which caps the frame rate. `Encoder::update`
-// still falls back to a software codec when no hardware encoder is usable, and a viewer
-// without a hardware decoder keeps its preference.
-fn decoding_preference_for(
-    private: bool,
-    mut decoding: base::message_proto::SupportedDecoding,
-) -> base::message_proto::SupportedDecoding {
-    use base::message_proto::supported_decoding::PreferCodec;
-    if private && (decoding.ability_h264 > 0 || decoding.ability_h265 > 0) {
-        match decoding.prefer.enum_value_or(PreferCodec::Auto) {
-            PreferCodec::VP8 | PreferCodec::VP9 | PreferCodec::AV1 => {
-                decoding.prefer = PreferCodec::Auto.into()
-            }
-            _ => {}
-        }
-    }
-    decoding
-}
-
 #[cfg(test)]
 mod test {
     #[allow(unused)]
@@ -7531,43 +7508,6 @@ mod test {
             assert!(ip_whitelist_entries(option).is_empty(), "{option:?}");
         }
         assert_eq!(ip_whitelist_entries("10.0.0.1, "), vec!["10.0.0.1"]);
-    }
-
-    #[test]
-    fn test_private_decoding_takes_a_hardware_codec_over_a_software_preference() {
-        use base::message_proto::supported_decoding::PreferCodec;
-        use base::message_proto::SupportedDecoding;
-
-        let mut prefers_vp9 = SupportedDecoding {
-            ability_h265: 1,
-            prefer: PreferCodec::VP9.into(),
-            ..Default::default()
-        };
-        assert_eq!(
-            decoding_preference_for(true, prefers_vp9.clone()).prefer,
-            PreferCodec::Auto.into()
-        );
-        // Outside the private build, and for a viewer with no hardware decoder, the
-        // preference stands.
-        assert_eq!(
-            decoding_preference_for(false, prefers_vp9.clone()).prefer,
-            PreferCodec::VP9.into()
-        );
-        prefers_vp9.ability_h265 = 0;
-        assert_eq!(
-            decoding_preference_for(true, prefers_vp9).prefer,
-            PreferCodec::VP9.into()
-        );
-
-        let prefers_h264 = SupportedDecoding {
-            ability_h264: 1,
-            prefer: PreferCodec::H264.into(),
-            ..Default::default()
-        };
-        assert_eq!(
-            decoding_preference_for(true, prefers_h264).prefer,
-            PreferCodec::H264.into()
-        );
     }
 
     #[test]
