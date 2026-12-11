@@ -3441,18 +3441,10 @@ impl LoginConfigHandler {
                 return None;
             }
         }
-        // A private session is one account's own devices behind its own relay.
-        // A saved "low" or "balanced" there caps the stream at a share of what
-        // the link can carry, and a scroll smears at that cap, so a private
-        // viewer asks for the best picture.  A custom rate is the viewer's own
-        // choice and is left alone.
-        let saved = self.image_quality.clone();
-        let q = if crate::common::private_server_enabled() && saved != "custom" {
-            "best".to_owned()
-        } else {
-            saved
-        };
-        if let Some(q) = self.get_image_quality_enum(&q, ignore_default) {
+        let q = self.image_quality.as_str();
+        // Send the saved balanced setting on private reconnects as well.
+        let omit_default = ignore_default && !crate::common::private_server_enabled();
+        if let Some(q) = self.get_image_quality_enum(q, omit_default) {
             msg.image_quality = q.into();
         } else if q == "custom" {
             let config = self.load_config();

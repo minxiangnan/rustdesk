@@ -2672,6 +2672,12 @@ pub fn load_custom_client() {
         // managed client installs them like any other client does.
         (keys::OPTION_ALLOW_AUTO_UPDATE.into(), "Y".into()),
         (keys::OPTION_ALLOW_WEBSOCKET.into(), "N".into()),
+        // Prefer the VPx software fallback in Auto; explicit AV1 still negotiates.
+        (keys::OPTION_AV1_TEST.into(), "N".into()),
+    ]);
+    config::DEFAULT_DISPLAY_SETTINGS.write().unwrap().extend([
+        (keys::OPTION_IMAGE_QUALITY.into(), "best".into()),
+        (keys::OPTION_CUSTOM_FPS.into(), "60".into()),
     ]);
     config::OVERWRITE_LOCAL_SETTINGS
         .write()

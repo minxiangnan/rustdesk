@@ -253,7 +253,7 @@ fn default_fps(private_session: bool) -> u32 {
 // sizes its frames for the rate it is opened at.
 fn encoder_fps(private_session: bool, custom_fps: Option<u32>) -> u32 {
     if private_session {
-        PRIVATE_FPS
+        custom_fps.unwrap_or(PRIVATE_FPS).clamp(MIN_FPS, PRIVATE_FPS)
     } else {
         custom_fps.unwrap_or(FPS).clamp(MIN_FPS, MAX_FPS)
     }
@@ -275,11 +275,8 @@ fn fps_cap_for(
     auto_adjust_fps: Option<u32>,
 ) -> u32 {
     if private_session {
-        // 60 whatever the viewer saved: 30 is the old client default, and a higher
-        // request only doubles the capture and encode work for frames no screen
-        // shows.  Decode backpressure does not pull it down either: a slow link
-        // lowers the bitrate instead.
-        return PRIVATE_FPS;
+        // A decoder capacity estimate is separate from the user's chosen cap.
+        return encoder_fps(true, custom_fps);
     }
     let mut fps = custom_fps.filter(|value| *value > 0).unwrap_or(FPS);
     if let Some(auto_adjust_fps) = auto_adjust_fps {
@@ -909,7 +906,7 @@ impl VideoQoS {
         self.users.insert(id, user);
         self.abr_config = Config::get_option("enable-abr") != "N";
         if self.private_session {
-            self.fps = PRIVATE_FPS;
+            self.adjust_fps();
         }
     }
 
@@ -931,6 +928,9 @@ impl VideoQoS {
         }
         if let Some(user) = self.users.get_mut(&id) {
             user.custom_fps = Some(fps);
+            if self.private_session {
+                self.adjust_fps();
+            }
         }
     }
 
@@ -1864,7 +1864,7 @@ mod tests {
         assert_eq!(fps_cap_for(true, None, None), 60);
         assert_eq!(fps_cap_for(true, None, Some(30)), 60);
         assert_eq!(fps_cap_for(true, None, Some(15)), 60);
-        assert_eq!(fps_cap_for(true, Some(30), Some(30)), 60);
+        assert_eq!(fps_cap_for(true, Some(30), Some(30)), 30);
         assert_eq!(fps_cap_for(true, Some(120), Some(15)), 60);
         assert_eq!(fps_cap_for(false, None, Some(30)), 30);
         assert_eq!(stream_fps_before_reply(true, 60), 60);
@@ -1872,7 +1872,7 @@ mod tests {
         // The encoder is opened at the rate the stream runs at: a hardware encoder
         // sizes its frames for that rate whatever the capture sends later.
         assert_eq!(encoder_fps(true, None), 60);
-        assert_eq!(encoder_fps(true, Some(30)), 60);
+        assert_eq!(encoder_fps(true, Some(30)), 30);
         assert_eq!(encoder_fps(true, Some(120)), 60);
         assert_eq!(encoder_fps(false, None), FPS);
         assert_eq!(encoder_fps(false, Some(120)), 120);
@@ -1915,29 +1915,29 @@ mod tests {
     }
 
     #[test]
-    fn private_session_runs_and_opens_the_encoder_at_sixty_whatever_the_viewer_sends() {
+    fn private_session_uses_requested_fps_for_capture_and_encoding() {
         let mut qos = private_qos();
         assert_eq!(qos.user_fps_limit(), 60);
-        qos.user_custom_fps(1, 30);
+        qos.user_custom_fps(1, 45);
         qos.user_auto_adjust_fps(1, 15);
-        assert_eq!(qos.user_fps_limit(), 60);
-        assert_eq!(qos.fps(), 60);
+        assert_eq!(qos.user_fps_limit(), 45);
+        assert_eq!(qos.fps(), 45);
         // A stalled probe used to halve the frame rate every second.  It costs the
         // bitrate 70 percent a second instead, and only once a second.
         qos.user_delay_response_elapsed(1, 3000);
-        assert_eq!(qos.fps(), 60);
+        assert_eq!(qos.fps(), 45);
         assert!(close(qos.ratio(), 0.3), "{}", qos.ratio());
         qos.user_delay_response_elapsed(1, 3500);
         assert!(close(qos.ratio(), 0.3), "{}", qos.ratio());
         qos.user_delay_response_elapsed(1, 4000);
-        assert_eq!(qos.fps(), 60);
+        assert_eq!(qos.fps(), 45);
         assert!(
             close(qos.ratio(), BR_MIN_HIGH_RESOLUTION),
             "down to the floor: {}",
             qos.ratio()
         );
         qos.user_network_delay(1, 4000);
-        assert_eq!(qos.fps(), 60);
+        assert_eq!(qos.fps(), 45);
     }
 
     #[test]
