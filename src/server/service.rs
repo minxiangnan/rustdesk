@@ -305,7 +305,10 @@ impl<T: Subscriber + From<ConnInner>> ServiceTmpl<T> {
                     log::debug!("Enter {} service inner loop", sp.name());
                     let tm = time::Instant::now();
                     if let Err(err) = callback(sp.clone()) {
-                        log::error!("Error of {} service: {}", sp.name(), err);
+                        // The whole chain: the outer context alone hides why a
+                        // capturer could not be created, which is the line a
+                        // missing screen recording permission ends in.
+                        log::error!("Error of {} service: {:#}", sp.name(), err);
                         if tm.elapsed() > time::Duration::from_millis(MAX_ERROR_TIMEOUT) {
                             error_timeout = HIBERNATE_TIMEOUT;
                         } else {
