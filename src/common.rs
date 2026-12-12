@@ -1093,6 +1093,32 @@ pub(crate) fn update_repository() -> (&'static str, &'static str) {
     }
 }
 
+/// Keep the signed URL as the artifact identity. Only the transport goes through CN60.
+pub(crate) fn update_fetch_url(canonical: &str) -> ResultType<std::borrow::Cow<'_, str>> {
+    if private_server_enabled() {
+        Ok(private_update_fetch_url(canonical)?.into())
+    } else {
+        Ok(canonical.into())
+    }
+}
+
+fn private_update_fetch_url(canonical: &str) -> ResultType<String> {
+    let (tag, filename) = canonical
+        .strip_prefix("https://github.com/minxiangnan/rustdesk/releases/download/")
+        .and_then(|rest| rest.split_once('/'))
+        .ok_or_else(|| anyhow!("Expected a private repository release asset"))?;
+    display_version_from_release_id(tag)?;
+    if filename.is_empty()
+        || !filename.starts_with("rustdesk-")
+        || !filename
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+    {
+        bail!("Invalid private release filename");
+    }
+    Ok(format!("{PRIVATE_API_SERVER}/updates/{tag}/{filename}"))
+}
+
 pub(crate) fn release_id_from_update_url(update_url: &str) -> ResultType<String> {
     let url = url::Url::parse(update_url)?;
     if url.scheme() != "https" || url.host_str() != Some("github.com") {
@@ -1280,18 +1306,17 @@ pub async fn do_check_software_update() -> hbb_common::ResultType<()> {
     result
 }
 
-// The private build has no update API of its own: the latest release of its
-// own GitHub repository is the update.
+// CN60 serves the latest published tag. Signed metadata still uses canonical GitHub URLs.
 async fn check_private_software_update() -> ResultType<()> {
     let (owner, repo) = update_repository();
-    let url = format!("https://api.github.com/repos/{owner}/{repo}/releases/latest");
+    let url = format!("{PRIVATE_API_SERVER}/updates/latest.json");
     let proxy_conf = Config::get_socks();
     let tls_url = get_url_for_tls(&url, &proxy_conf);
     let tls_type = get_cached_tls_type(tls_url).unwrap_or(TlsType::Rustls);
     let client = create_http_client_async(tls_type, false);
     let result: ResultType<Bytes> = match client
         .get(&url)
-        .header("Accept", "application/vnd.github+json")
+        .header("Accept", "application/json")
         .header("User-Agent", "RustDesk")
         .send()
         .await
@@ -3305,6 +3330,35 @@ mod tests {
         self,
         time::{interval, interval_at, sleep, Duration, Instant, Interval},
     };
+
+    #[test]
+    fn private_update_transport_maps_only_canonical_release_assets() {
+        const BASE: &str = "https://github.com/minxiangnan/rustdesk/releases/download";
+        for name in [
+            "rustdesk-update.json",
+            "rustdesk-update.json.sig",
+            "rustdesk-1.5.3-aarch64-signed.apk",
+            "rustdesk-1.5.3-x86_64.exe",
+            "rustdesk-1.5.3-aarch64.dmg",
+        ] {
+            assert_eq!(
+                private_update_fetch_url(&format!("{BASE}/v1.5.3-55/{name}")).unwrap(),
+                format!("{PRIVATE_API_SERVER}/updates/v1.5.3-55/{name}")
+            );
+        }
+        for path in [
+            "../rustdesk-update.json",
+            "v1.5.3/../x",
+            "v1.5.3/rustdesk-foo%2Fbar",
+            "v1.5.3/rustdesk-x?redirect=x",
+            "v1.5.3/rustdesk-x/y",
+        ] {
+            assert!(private_update_fetch_url(&format!("{BASE}/{path}")).is_err());
+        }
+        assert!(
+            private_update_fetch_url("https://example.com/v1.5.3/rustdesk-update.json").is_err()
+        );
+    }
 
     #[test]
     fn relay_uuid_rejects_control_bytes_but_not_other_id_formats() {

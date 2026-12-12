@@ -32,6 +32,8 @@ pub(super) fn ensure_verified_update_artifact(
             remove_cached_update_artifact(file_path)?;
         }
     }
+    let fetch_url = crate::common::update_fetch_url(download_url)?;
+    let download_url = fetch_url.as_ref();
     let client = create_http_client_with_url_strict(download_url)?;
     let response = client.get(download_url).send()?;
     if !response.status().is_success() {

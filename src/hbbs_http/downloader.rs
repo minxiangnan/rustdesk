@@ -197,7 +197,8 @@ async fn do_download(
     request: DownloadRequest,
     mut rx_cancel: UnboundedReceiver<()>,
 ) -> ResultType<bool> {
-    let client = create_http_client_async_with_url_strict(&request.url).await?;
+    let fetch_url = crate::common::update_fetch_url(&request.url)?;
+    let client = create_http_client_async_with_url_strict(&fetch_url).await?;
 
     let mut is_all_downloaded = false;
     let mut downloaded_size = 0_u64;
@@ -206,7 +207,7 @@ async fn do_download(
         _ = rx_cancel.recv() => {
             return Ok(is_all_downloaded);
         }
-        resp = client.get(request.url).send() => {
+        resp = client.get(fetch_url.as_ref()).send() => {
             response = resp?.error_for_status()?;
         }
     }
