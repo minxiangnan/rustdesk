@@ -459,6 +459,8 @@ Future<void> _testSessionSpeed(FFI ffi) async {
     content: Column(mainAxisSize: MainAxisSize.min, crossAxisAlignment: CrossAxisAlignment.start, children: [
       Text('${translate('Receive rate')}  ${test.mbps.toStringAsFixed(2)} Mbps'),
       Text('${translate('Decoded frames')}  ${test.fps.toStringAsFixed(1)} FPS'),
+      if (test.videoSamples > 0)
+        Text('< 45 FPS   ${test.belowTargetSamples} / ${test.videoSamples}'),
       Text('${translate('Peak round trip')}  ${test.peakRtt > 0 ? '${test.peakRtt} ms' : '—'}'),
       const SizedBox(height: 12),
       Text(translate(test.advice)),
