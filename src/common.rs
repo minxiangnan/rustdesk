@@ -1189,38 +1189,31 @@ pub(crate) fn url_has_explicit_port(raw_url: &str) -> bool {
 }
 
 pub(crate) fn display_version_from_release_id(release_id: &str) -> ResultType<String> {
-    let release_id = release_id.strip_prefix('v').unwrap_or(release_id);
-    // A build number after the release version tells builds of one release
-    // apart: 1.5.3-12 is the twelfth build of 1.5.3.
-    let (display_version, build) = match release_id.split_once('-') {
-        Some((display_version, build)) => (display_version, Some(build)),
-        None => (release_id, None),
-    };
-    let segments = display_version.split('.').collect::<Vec<_>>();
-    if segments.len() != 3
-        || segments.iter().any(|segment| {
-            segment.is_empty()
-                || !segment.chars().all(|c| c.is_ascii_digit())
-                || segment.parse::<u16>().is_err()
-        })
-    {
-        bail!("Release id is not a stable display version: {}", release_id);
-    }
-    if get_version_number(display_version) <= 0 {
-        bail!("Release id has invalid display version: {}", release_id);
-    }
-    match build {
-        None => Ok(display_version.to_owned()),
-        Some(build) => {
-            if build.is_empty()
-                || !build.chars().all(|c| c.is_ascii_digit())
-                || build.parse::<u32>().is_err()
-            {
-                bail!("Release id has invalid build number: {}", release_id);
-            }
-            Ok(format!("{display_version}-{build}"))
+    release_version_parts(release_id)?;
+    Ok(release_id.strip_prefix('v').unwrap_or(release_id).to_owned())
+}
+
+// Compare the build only after the three version components. The protocol's
+// get_version_number packs patch and build into the same field.
+fn release_version_parts(release_id: &str) -> ResultType<(u16, u16, u16, u32)> {
+    let version = release_id.strip_prefix('v').unwrap_or(release_id);
+    let (base, build) = version.split_once('-').unwrap_or((version, "0"));
+    let mut parts = base.split('.');
+    let mut next = || -> ResultType<u16> {
+        let part = parts.next().unwrap_or_default();
+        if part.is_empty() || !part.bytes().all(|c| c.is_ascii_digit()) {
+            bail!("Release id is not a stable display version: {release_id}");
         }
+        Ok(part.parse()?)
+    };
+    let (major, minor, patch) = (next()?, next()?, next()?);
+    if parts.next().is_some() || (major, minor, patch) == (0, 0, 0) {
+        bail!("Release id has invalid display version: {release_id}");
     }
+    if build.is_empty() || !build.bytes().all(|c| c.is_ascii_digit()) {
+        bail!("Release id has invalid build number: {release_id}");
+    }
+    Ok((major, minor, patch, build.parse()?))
 }
 
 fn clear_software_update_url() {
@@ -1235,9 +1228,7 @@ fn process_software_update_check_response(bytes: Bytes) -> ResultType<()> {
 
 fn apply_software_update_url(response_url: String) -> ResultType<()> {
     let release_id = release_id_from_update_url(&response_url)?;
-    let latest_release_version = display_version_from_release_id(&release_id)?;
-
-    if get_version_number(&latest_release_version) > get_version_number(crate::VERSION) {
+    if release_version_parts(&release_id)? > release_version_parts(crate::VERSION)? {
         #[cfg(feature = "flutter")]
         {
             let mut m = HashMap::new();
@@ -3386,6 +3377,18 @@ mod tests {
             release_id_from_update_url(&format!("{update_url}/")).unwrap(),
             "v1.4.6"
         );
+    }
+
+    #[test]
+    fn release_order_compares_patch_before_build() {
+        let version = |s| release_version_parts(s).unwrap();
+        assert!(version("v1.5.4-1") > version("1.5.3-55"));
+        assert!(version("v1.6.0-1") > version("1.5.3-4294967295"));
+        assert!(version("v1.5.3-100") > version("1.5.3-99"));
+        assert_eq!(version("v1.5.3-0"), version("1.5.3"));
+        for invalid in ["v1.5.3-+1", "1.5.3-4294967296", "65536.1.1", "0.0.0"] {
+            assert!(release_version_parts(invalid).is_err());
+        }
     }
 
     #[test]
