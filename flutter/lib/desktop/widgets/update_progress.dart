@@ -153,7 +153,8 @@ class UpdateProgressState extends State<UpdateProgress> {
     cancelQueryTimer();
     platformFFI.unregisterEventHandler(
         _eventKeyDownloadNewVersion, _eventKeyDownloadNewVersion);
-    platformFFI.unregisterEventHandler(_eventKeyUpdateMe, _eventKeyUpdateMe);
+    // The install request belongs to the confirmation dialog that replaces
+    // this widget. Its event handler unregisters itself when verification ends.
     super.dispose();
   }
 
@@ -277,7 +278,7 @@ class UpdateProgressState extends State<UpdateProgress> {
     final downloadUrl = widget.downloadUrl;
     msgBox(
       gFFI.sessionId,
-      'custom-nocancel',
+      isAndroid ? 'custom' : 'custom-nocancel',
       '{$appName} Update',
       '{$appName}-to-update-tip',
       '',
@@ -295,7 +296,7 @@ class UpdateProgressState extends State<UpdateProgress> {
           _showUpdateError(releasePageUrl, error.toString());
         }
       },
-      submitTimeout: 5,
+      submitTimeout: isAndroid ? null : 5,
     );
   }
 

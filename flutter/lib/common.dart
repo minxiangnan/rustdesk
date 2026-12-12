@@ -979,6 +979,8 @@ class OverlayDialogManager {
   bool existing(String tag) {
     return _dialogs.keys.contains(tag);
   }
+
+  bool get canShowUpdate => _dialogs.isEmpty && _overlayKeyState.state != null;
 }
 
 makeMobileActionsOverlayEntry(VoidCallback? onHide, {FFI? ffi}) {

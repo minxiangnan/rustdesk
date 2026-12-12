@@ -49,6 +49,8 @@ class _ConnectionPageState extends State<ConnectionPage> {
   final AllPeersLoader _allPeersLoader = AllPeersLoader();
 
   StreamSubscription? _uniLinksSubscription;
+  Worker? _updateWorker;
+  static String _attemptedRelease = '';
 
   // https://github.com/flutter/flutter/issues/157244
   Iterable<Peer> _autocompleteOpts = [];
@@ -64,6 +66,10 @@ class _ConnectionPageState extends State<ConnectionPage> {
   @override
   void initState() {
     super.initState();
+    if (isAndroid && privateNetworkEnabled) {
+      _updateWorker = ever<String>(stateGlobal.updateUrl, _scheduleUpdate);
+      _scheduleUpdate(stateGlobal.updateUrl.value);
+    }
     _allPeersLoader.init(setState);
     _idFocusNode.addListener(onFocusChanged);
     if (_idController.text.isEmpty) {
@@ -77,6 +83,24 @@ class _ConnectionPageState extends State<ConnectionPage> {
       });
     }
     Get.put<TextEditingController>(_idEditingController);
+  }
+
+  // A startup check may finish before login. Wait for a visible, idle home
+  // screen and leave the manual retry available after cancellation or failure.
+  void _scheduleUpdate(String url) {
+    if (url.isEmpty || url == _attemptedRelease) return;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted ||
+          url != stateGlobal.updateUrl.value ||
+          url == _attemptedRelease ||
+          WidgetsBinding.instance.lifecycleState != AppLifecycleState.resumed ||
+          ModalRoute.of(context)?.isCurrent != true ||
+          !gFFI.dialogManager.canShowUpdate ||
+          gFFI.serverModel.clients.isNotEmpty ||
+          !mainGetBoolOptionSync(kOptionAllowAutoUpdate)) return;
+      _attemptedRelease = url;
+      unawaited(handleUpdate(url));
+    });
   }
 
   @override
@@ -129,6 +153,7 @@ class _ConnectionPageState extends State<ConnectionPage> {
               // The build is its own release: the update is downloaded from
               // it, checked against its signed metadata, and installed by the
               // package installer.  No other domain is asked for anything.
+              _attemptedRelease = updateUrl;
               await handleUpdate(updateUrl);
             },
             child: Container(
@@ -357,6 +382,7 @@ class _ConnectionPageState extends State<ConnectionPage> {
 
   @override
   void dispose() {
+    _updateWorker?.dispose();
     _uniLinksSubscription?.cancel();
     _idController.dispose();
     _idFocusNode.removeListener(onFocusChanged);
