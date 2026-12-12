@@ -159,12 +159,15 @@ fn start_auto_update_check() -> Sender<UpdateMsg> {
 
 fn start_auto_update_check_(rx_msg: Receiver<UpdateMsg>) {
     std::thread::sleep(INITIAL_CHECK_DELAY);
-    if let Err(e) = check_update(false) {
-        log::error!("Error checking for updates: {}", e);
-    }
-
+    let mut check_interval = if !has_no_active_conns() {
+        RETRY_INTERVAL
+    } else if let Err(err) = check_update(false) {
+        log::error!("Error checking for updates: {err}");
+        RETRY_INTERVAL
+    } else {
+        DUR_ONE_DAY
+    };
     let mut last_check_time = Instant::now();
-    let mut check_interval = DUR_ONE_DAY;
     loop {
         let recv_res = rx_msg.recv_timeout(check_interval);
         match &recv_res {
@@ -192,10 +195,8 @@ fn start_auto_update_check_(rx_msg: Receiver<UpdateMsg>) {
 }
 
 fn check_update(manually: bool) -> ResultType<()> {
-    // On macOS, auto-update is handled by check_update_as_root() in the service process.
-    // The shared check_update() path is only used for manual update checks from the GUI.
     #[cfg(target_os = "macos")]
-    if !manually {
+    if !manually && !crate::common::private_server_enabled() {
         return Ok(());
     }
     #[cfg(target_os = "windows")]
@@ -237,24 +238,25 @@ fn check_update(manually: bool) -> ResultType<()> {
         let Some(file_path) = get_update_download_file_from_url(download_url) else {
             bail!("Failed to get the file path from the URL: {}", download_url);
         };
+        #[cfg(target_os = "macos")]
+        if crate::common::private_server_enabled() && !has_no_active_conns_ipc() {
+            bail!("Deferring download until all Mac sessions are idle");
+        }
         ensure_verified_update_artifact(download_url, &file_path, artifact.size, &artifact.sha256)?;
         // We have checked if the `conns` is empty before, but we need to check again.
         // No need to care about the downloaded file here, because it's rare case that the `conns` are empty
         // before the download, but not empty after the download.
-        if has_no_active_conns() {
-            #[cfg(target_os = "windows")]
-            update_new_version(update_msi, version, &file_path, &artifact.sha256);
-            #[cfg(target_os = "macos")]
-            {
-                let Some(file_path) = file_path.to_str() else {
-                    bail!("Invalid UTF-8 path: {}", file_path.display());
-                };
-                crate::platform::macos::update_to_verified_dmg(
-                    file_path,
-                    &artifact.sha256,
-                    Some(artifact.size),
-                )?;
-            }
+        if !has_no_active_conns() {
+            bail!("Session started during download, deferring installation");
+        }
+        #[cfg(target_os = "windows")]
+        update_new_version(update_msi, version, &file_path, &artifact.sha256);
+        #[cfg(target_os = "macos")]
+        {
+            let Some(file_path) = file_path.to_str() else {
+                bail!("Invalid UTF-8 path: {}", file_path.display());
+            };
+            crate::platform::macos::update_to_verified_dmg(file_path, &artifact)?;
         }
     }
     Ok(())

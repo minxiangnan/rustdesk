@@ -1826,6 +1826,10 @@ pub fn main_get_last_remote_id() -> String {
 
 pub fn main_get_software_update_url() {
     crate::common::check_software_update();
+    #[cfg(target_os = "macos")]
+    if crate::common::private_server_enabled() && crate::platform::is_installed() {
+        crate::updater::start_auto_update();
+    }
 }
 
 pub fn main_get_home_dir() -> String {
@@ -2981,8 +2985,7 @@ pub fn main_set_common(_key: String, _value: String) {
             #[cfg(target_os = "macos")]
             let update_res = crate::platform::macos::update_to_verified_dmg(
                 new_version_file_str,
-                &artifact.sha256,
-                Some(artifact.size),
+                &artifact,
             );
             // Android installs through its own package installer, and an app
             // cannot start that itself: the UI is handed the verified file and

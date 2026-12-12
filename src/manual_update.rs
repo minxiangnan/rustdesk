@@ -126,11 +126,7 @@ fn update_verified_dmg(
         },
     )?;
     println!("Updating from DMG verified by signed metadata: {dmg_path}");
-    crate::platform::macos::update_to_verified_dmg(
-        dmg_path,
-        &artifact.sha256,
-        Some(artifact.size),
-    )?;
+    crate::platform::macos::update_to_verified_dmg(dmg_path, &artifact)?;
     println!("Verified update process started");
     Ok(())
 }

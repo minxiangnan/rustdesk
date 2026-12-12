@@ -2,6 +2,7 @@
 // https://github.com/servo/core-foundation-rs
 // https://github.com/rust-windowing/winit
 
+mod private_components;
 mod update_temp;
 mod verified_dmg;
 
@@ -884,7 +885,9 @@ pub fn lock_screen() {
 pub fn start_os_service() {
     log::info!("Username: {}", crate::username());
     // Silent auto-update — runs as root via LaunchDaemon, no osascript dialog needed
-    crate::updater::start_auto_update_macos();
+    if !crate::common::private_server_enabled() {
+        crate::updater::start_auto_update_macos();
+    }
     if let Err(err) = crate::ipc::start("_service") {
         log::error!("Failed to start ipc_service: {}", err);
     }
@@ -993,6 +996,11 @@ fn update_me_from_app_dir(app_dir: String) -> ResultType<()> {
 fn update_me_from_source(update_source: UpdateSource) -> ResultType<()> {
     let app_name = crate::get_app_name();
     validate_install_app_name(&app_name)?;
+    if crate::common::private_server_enabled()
+        && Path::new("/Applications").join(format!("{app_name}.app")).try_exists()?
+    {
+        bail!("Use the signed component update to preserve this installation's signature");
+    }
     let is_installed_daemon = is_installed_daemon(false);
     let option_stop_service = "stop-service";
     let is_service_stopped = hbb_common::config::option2bool(
@@ -1121,21 +1129,36 @@ pub fn update_from_dmg(dmg_path: &str) -> ResultType<()> {
     Ok(())
 }
 
-pub fn update_to_verified_dmg(
+pub(crate) fn update_to_verified_dmg(
     file: &str,
-    expected_sha256: &str,
-    expected_size: Option<u64>,
+    artifact: &crate::update_metadata::VerifiedUpdateArtifact,
 ) -> ResultType<()> {
-    let verified_dmg = copy_and_verify_dmg_file(file, expected_sha256, expected_size)?;
-    update_from_verified_dmg(&verified_dmg)?;
+    let verified_dmg = copy_and_verify_dmg_file(file, &artifact.sha256, Some(artifact.size))?;
+    update_from_verified_dmg(&verified_dmg, &artifact.version)?;
     // Remove the private DMG copy before this process exits.
     drop(verified_dmg);
     quit_gui();
     Ok(())
 }
 
-fn update_from_verified_dmg(verified_dmg: &VerifiedDmg) -> ResultType<()> {
+fn update_from_verified_dmg(verified_dmg: &VerifiedDmg, expected_version: &str) -> ResultType<()> {
     println!("Starting update from verified DMG");
+    if crate::common::private_server_enabled() {
+        verify_stored_dmg(verified_dmg)?;
+        let guard = attach_dmg(verified_dmg_path(verified_dmg)?)?;
+        let app = crate::get_app_name();
+        validate_install_app_name(&app)?;
+        let candidate = Path::new(guard.mount_point()).join(format!("{app}.app"));
+        if staged_release_version(&candidate, expected_version)? != expected_version {
+            bail!("Mac bundle version differs from signed release metadata");
+        }
+        return private_components::install(
+            &Path::new("/Applications").join(format!("{app}.app")),
+            &candidate,
+            || crate::updater::has_no_active_conns() && crate::updater::has_no_active_conns_ipc(),
+            || relaunch_after_update_exit(&app),
+        );
+    }
     update_me_from_source(verified_dmg_update_source(verified_dmg)?)?;
     println!("Update process started");
     Ok(())
@@ -1223,6 +1246,16 @@ fn read_bundle_plist_value(app: &Path, key: &str) -> ResultType<String> {
     Ok(value.trim().to_owned())
 }
 
+fn staged_release_version(app: &Path, expected: &str) -> ResultType<String> {
+    let version = read_bundle_plist_value(app, "CFBundleShortVersionString")?;
+    if expected.contains('-') {
+        let build = read_bundle_plist_value(app, "CFBundleVersion")?;
+        Ok(format!("{version}-{build}"))
+    } else {
+        Ok(version)
+    }
+}
+
 fn verify_update_app_identity(installed: &Path, candidate: &Path) -> ResultType<()> {
     let installed_id = read_bundle_plist_value(installed, "CFBundleIdentifier")?;
     let candidate_id = read_bundle_plist_value(candidate, "CFBundleIdentifier")?;
@@ -1235,6 +1268,9 @@ fn verify_update_app_identity(installed: &Path, candidate: &Path) -> ResultType<
 /// Performs a silent update from a DMG file without any osascript dialog.
 /// Must be called from a process running as root (e.g. the service binary).
 pub fn update_from_dmg_as_root(dmg_path: &str, expected_version: &str) -> ResultType<()> {
+    if crate::common::private_server_enabled() {
+        bail!("Private Mac updates run in the application owner's session");
+    }
     let app_name = crate::get_app_name();
     validate_install_app_name(&app_name)?;
     let app_bundle = format!("/Applications/{}.app", app_name);
@@ -1271,24 +1307,7 @@ pub fn update_from_dmg_as_root(dmg_path: &str, expected_version: &str) -> Result
     // service before changing plists or executing anything from the staged
     // bundle. A release asset with the right filename but the wrong bundle
     // must not be allowed to replace the installed application.
-    let info_plist = format!("{}/Contents/Info.plist", src_app);
-    let staged_version_result = (|| -> ResultType<String> {
-        let output = Command::new("/usr/libexec/PlistBuddy")
-            .args(["-c", "Print :CFBundleShortVersionString", &info_plist])
-            .output()?;
-        if !output.status.success() {
-            bail!(
-                "[root-update] failed to read staged bundle version: {}",
-                String::from_utf8_lossy(&output.stderr).trim()
-            );
-        }
-        let version = String::from_utf8(output.stdout)
-            .map_err(|err| anyhow!("[root-update] staged bundle version is not UTF-8: {}", err))?;
-        if version.trim().is_empty() {
-            bail!("[root-update] staged bundle version is empty");
-        }
-        Ok(version.trim().to_owned())
-    })();
+    let staged_version_result = staged_release_version(Path::new(&src_app), expected_version);
     let staged_version = match staged_version_result {
         Ok(version) => version,
         Err(err) => {
@@ -2236,6 +2255,25 @@ mod update_tests {
 
         std::fs::remove_dir_all(test_dir).unwrap();
         assert!(result.is_ok());
+    }
+
+    #[test]
+    fn mac_release_matches_both_version_and_build() {
+        let app = tempfile::tempdir().unwrap();
+        let contents = app.path().join("Contents");
+        std::fs::create_dir(&contents).unwrap();
+        let plist = contents.join("Info.plist");
+        for build in ["71", "59"] {
+            std::fs::write(&plist, format!(
+                r#"<plist version="1.0"><dict>
+                <key>CFBundleShortVersionString</key><string>1.5.3</string>
+                <key>CFBundleVersion</key><string>{build}</string>
+                </dict></plist>"#
+            )).unwrap();
+            assert_eq!(staged_release_version(app.path(), "1.5.3").unwrap(), "1.5.3");
+            let version = staged_release_version(app.path(), "1.5.3-59").unwrap();
+            assert_eq!(version == "1.5.3-59", build == "59");
+        }
     }
 
     #[test]
