@@ -38,7 +38,8 @@ def sync():
     assets[f'rustdesk-{version}-aarch64-signed.apk'] = ('android', 'aarch64', 'apk')
     metadata, signature = 'rustdesk-update.json', 'rustdesk-update.json.sig'
     expected = set(assets) | {metadata, signature}
-    if not expected.issubset({item['name'] for item in release['assets']}):
+    asset_ids = {item['name']: item['id'] for item in release['assets']}
+    if not expected.issubset(asset_ids):
         raise ValueError(f'{tag} is incomplete')
 
     latest = ROOT / 'latest.json'
@@ -49,9 +50,13 @@ def sync():
         staged.mkdir(mode=0o755)
 
         def fetch(name):
+            asset_id = asset_ids[name]
+            if type(asset_id) is not int or asset_id <= 0:
+                raise ValueError('Invalid GitHub release asset ID')
             subprocess.run(['curl', '-fsSL', '--proto', '=https', '--proto-redir', '=https',
                             '--retry', '2', '--max-time', '600', '-o', str(staged / name),
-                            f'{BASE}/{tag}/{name}'], check=True)
+                            '-H', 'Accept: application/octet-stream',
+                            f'https://api.github.com/repos/{REPO}/releases/assets/{asset_id}'], check=True)
         fetch(metadata)
         fetch(signature)
         raw = (staged / metadata).read_bytes()
