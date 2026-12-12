@@ -14,12 +14,48 @@ os.environ['RUSTDESK_UPDATE_ED25519_KEY_ID'] = '2026-ed25519-private'
 os.environ['RUSTDESK_UPDATE_ED25519_PUBLIC_KEY'] = base64.b64encode(bytes.fromhex(
     '7991ab730bafc0e2e76c3bd8f84f1bffae2b72e749d4e45f5c4b4977a87e2717'
 )).decode()
-from generate_update_metadata import command_verify, verify_metadata_signature
+from generate_update_metadata import command_verify, sha256_hex, verify_metadata_signature
 from argparse import Namespace
 
 REPO = 'minxiangnan/rustdesk'
 BASE = f'https://github.com/{REPO}/releases/download'
 ROOT = Path('/opt/rustdesk/updates')
+
+
+def fetch_package(asset_id, artifact, destination):
+    digest = artifact['sha256']
+    size = artifact['size']
+    if not re.fullmatch(r'[0-9a-f]{64}', digest) or type(size) is not int or size <= 0:
+        raise ValueError('Invalid signed package size or digest')
+    if type(asset_id) is not int or asset_id <= 0:
+        raise ValueError('Invalid GitHub release asset ID')
+    cache = ROOT.parent / '.release-downloads'
+    cache.mkdir(mode=0o700, exist_ok=True)
+    partial = cache / digest
+    if partial.exists() and partial.stat().st_size >= size:
+        if partial.stat().st_size == size and sha256_hex(partial) == digest:
+            os.link(partial, destination)
+            return partial
+        partial.unlink()
+    url = f'https://api.github.com/repos/{REPO}/releases/assets/{asset_id}'
+    for attempt in range(3):
+        result = subprocess.run([
+            'curl', '-fsSL', '--proto', '=https', '--proto-redir', '=https',
+            '--connect-timeout', '20', '--max-time', '600', '--speed-time', '45',
+            '--speed-limit', '1024', '--continue-at', '-', '--max-filesize', str(size),
+            '-o', str(partial), '-H', 'Accept: application/octet-stream', url,
+        ])
+        if result.returncode == 0:
+            break
+        if result.returncode == 33:
+            partial.unlink(missing_ok=True)
+        if attempt == 2:
+            result.check_returncode()
+    if partial.stat().st_size != size or sha256_hex(partial) != digest:
+        partial.unlink()
+        raise ValueError(f'Corrupt download: {destination.name}')
+    os.link(partial, destination)
+    return partial
 
 
 def sync():
@@ -61,12 +97,16 @@ def sync():
         fetch(signature)
         raw = (staged / metadata).read_bytes()
         verify_metadata_signature(raw, json.loads((staged / signature).read_bytes()))
+        signed = json.loads(raw)
+        items = signed['artifacts']
         selectors = {item['file_name']: (item['platform'], item['arch'], item['format'])
-                     for item in json.loads(raw)['artifacts']}
-        if selectors != assets:
+                     for item in items}
+        if signed['release_id'] != tag or len(items) != len(assets) or selectors != assets:
             raise ValueError('Signed metadata does not describe all five target packages')
-        for name in assets:
-            fetch(name)
+        cached = []
+        for item in items:
+            name = item['file_name']
+            cached.append(fetch_package(asset_ids[name], item, staged / name))
         command_verify(Namespace(metadata=staged / metadata, signature=staged / signature,
                                  artifact=[staged / name for name in assets], release_id=tag,
                                  version=tag[1:], package_id='rustdesk', release_base_url=BASE))
@@ -84,6 +124,8 @@ def sync():
         index = Path(staging) / 'latest.json'
         index.write_text(json.dumps({'tag_name': tag}) + '\n')
         index.replace(latest)
+        for package in cached:
+            package.unlink(missing_ok=True)
 
 
 if __name__ == '__main__':
