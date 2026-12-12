@@ -404,10 +404,13 @@ impl<T: InvokeUiSession> Remote<T> {
 
                             let fps = self.video_threads.iter().map(|(k, v)| {
                                 // Correcting the inaccuracy of status_timer
-                                (k.clone(), (*v.frame_count.read().unwrap() as i32) * 1000 / elapsed as i32)
+                                (k.clone(), (v.frame_count.swap(0, Ordering::Relaxed) as i32) * 1000 / elapsed as i32)
                             }).collect::<HashMap<usize, i32>>();
+                            let coalesced = self.video_threads.iter().map(|(&k, v)| {
+                                (k, v.coalesced.swap(0, Ordering::Relaxed))
+                            }).collect::<HashMap<_, _>>();
                             log::debug!(
-                                "video status: decoded fps={:?}, decode capacity={:?}, queued={:?}, {speed}, direct={direct}",
+                                "video status: decoded fps={:?}, decode capacity={:?}, queued={:?}, {speed}, direct={direct}, codec={:?}, coalesced={coalesced:?}",
                                 fps,
                                 self.video_threads.iter().map(|(k, v)| {
                                     (k.clone(), *v.decode_fps.read().unwrap())
@@ -415,10 +418,8 @@ impl<T: InvokeUiSession> Remote<T> {
                                 self.video_threads.iter().map(|(k, v)| {
                                     (k.clone(), v.video_queue.read().unwrap().len())
                                 }).collect::<HashMap<usize, usize>>(),
+                                self.video_format,
                             );
-                            self.video_threads.iter().for_each(|(_, v)| {
-                                *v.frame_count.write().unwrap() = 0;
-                            });
                             self.fps_control(direct, fps.clone(), &mut peer).await;
                             let chroma = self.chroma.read().unwrap().clone();
                             let chroma = match chroma {
@@ -1747,19 +1748,8 @@ impl<T: InvokeUiSession> Remote<T> {
                     let Some(thread) = self.video_threads.get_mut(&display) else {
                         return true;
                     };
-                    if Self::contains_key_frame(&vf) {
-                        thread
-                            .video_sender
-                            .send(MediaData::VideoFrame(Box::new(vf)))
-                            .ok();
-                    } else {
-                        let video_queue = thread.video_queue.read().unwrap();
-                        if video_queue.force_push(vf).is_some() {
-                            drop(video_queue);
-                            self.handler.refresh_video(display as _);
-                        } else {
-                            thread.video_sender.send(MediaData::VideoQueue).ok();
-                        }
+                    if thread.enqueue(Self::contains_key_frame(&vf), vf) {
+                        self.handler.refresh_video(display as _);
                     }
                 }
                 Some(message::Union::Hash(hash)) => {
@@ -2952,17 +2942,24 @@ impl<T: InvokeUiSession> Remote<T> {
         let video_queue = Arc::new(RwLock::new(ArrayQueue::new(client::VIDEO_QUEUE_SIZE)));
         let (video_sender, video_receiver) = std::sync::mpsc::channel::<MediaData>();
         let decode_fps = Arc::new(RwLock::new(None));
-        let frame_count = Arc::new(RwLock::new(0));
+        let frame_count = Arc::new(AtomicUsize::new(0));
+        let coalesced = Arc::new(AtomicUsize::new(0));
         let discard_queue = Arc::new(RwLock::new(false));
         let video_thread = VideoThread {
             video_queue: video_queue.clone(),
             video_sender,
             decode_fps: decode_fps.clone(),
             frame_count: frame_count.clone(),
+            coalesced: coalesced.clone(),
+            overflow_at: None,
             fps_control: Default::default(),
             discard_queue: discard_queue.clone(),
         };
         let handler = self.handler.ui_handler.clone();
+        let private_desktop =
+            crate::common::private_server_enabled() && !self.handler.is_view_camera();
+        let mut last_submitted = None;
+        let pending = video_queue.clone();
         crate::client::start_video_thread(
             self.handler.clone(),
             display,
@@ -2975,7 +2972,17 @@ impl<T: InvokeUiSession> Remote<T> {
                   data: &mut scrap::ImageRgb,
                   _texture: *mut c_void,
                   pixelbuffer: bool| {
-                *frame_count.write().unwrap() += 1;
+                frame_count.fetch_add(1, Ordering::Relaxed);
+                // Decode and record every reference frame. During a burst, avoid uploading
+                // stale images faster than the display can use them. Always submit the tail.
+                if private_desktop {
+                    let now = Instant::now();
+                    if !submit_decoded_frame(last_submitted, now, pending.read().unwrap().len()) {
+                        coalesced.fetch_add(1, Ordering::Relaxed);
+                        return;
+                    }
+                    last_submitted = Some(now);
+                }
                 if pixelbuffer {
                     handler.on_rgba(display, data);
                 } else {
@@ -3208,9 +3215,40 @@ struct VideoThread {
     video_queue: Arc<RwLock<ArrayQueue<VideoFrame>>>,
     video_sender: MediaSender,
     decode_fps: Arc<RwLock<Option<usize>>>,
-    frame_count: Arc<RwLock<usize>>,
+    frame_count: Arc<AtomicUsize>,
+    coalesced: Arc<AtomicUsize>,
+    overflow_at: Option<Instant>,
     discard_queue: Arc<RwLock<bool>>,
     fps_control: FpsControl,
+}
+
+fn submit_decoded_frame(last: Option<Instant>, now: Instant, pending: usize) -> bool {
+    pending == 0 || last.map_or(true, |at| now.duration_since(at) >= Duration::from_millis(16))
+}
+
+impl VideoThread {
+    // The channel orders keyframes and queue slots. Evicting a slot would shift
+    // later deltas across a keyframe and feed the decoder the wrong references.
+    // Return true when the sender needs to supply a fresh keyframe.
+    fn enqueue(&mut self, is_key: bool, vf: VideoFrame) -> bool {
+        if is_key {
+            self.overflow_at = None;
+            self.video_sender
+                .send(MediaData::VideoFrame(Box::new(vf)))
+                .ok();
+        } else if let Some(at) = self.overflow_at {
+            if at.elapsed() >= Duration::from_secs(1) {
+                self.overflow_at = Some(Instant::now());
+                return true;
+            }
+        } else if self.video_queue.read().unwrap().push(vf).is_err() {
+            self.overflow_at = Some(Instant::now());
+            return true;
+        } else {
+            self.video_sender.send(MediaData::VideoQueue).ok();
+        }
+        false
+    }
 }
 
 impl Drop for VideoThread {
@@ -3288,21 +3326,61 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn decode_estimate_is_backpressure_beside_the_manual_fps() {
-        let (mut remote, mut peer, mut far) = remote_and_peer().await;
-        let (video_sender, _video_receiver) = std::sync::mpsc::channel();
-        remote.video_threads.insert(
-            0,
+    #[test]
+    fn bursts_keep_first_last_and_periodic_ui_updates() {
+        let start = Instant::now();
+        assert!(submit_decoded_frame(None, start, 7));
+        let mut last = Some(start);
+        let mut submitted = Vec::new();
+        for t in 1..=39 {
+            let now = start + Duration::from_millis(t);
+            if submit_decoded_frame(last, now, (39 - t) as usize) {
+                submitted.push(t);
+                last = Some(now);
+            }
+        }
+        assert_eq!(submitted, [16, 32, 39]);
+    }
+
+    fn test_video_thread(capacity: usize) -> (VideoThread, std::sync::mpsc::Receiver<MediaData>) {
+        let (video_sender, receiver) = std::sync::mpsc::channel();
+        (
             VideoThread {
-                video_queue: Arc::new(RwLock::new(ArrayQueue::new(client::VIDEO_QUEUE_SIZE))),
+                video_queue: Arc::new(RwLock::new(ArrayQueue::new(capacity))),
                 video_sender,
                 decode_fps: Arc::new(RwLock::new(Some(23))),
                 frame_count: Default::default(),
+                coalesced: Default::default(),
+                overflow_at: None,
                 discard_queue: Default::default(),
                 fps_control: Default::default(),
             },
-        );
+            receiver,
+        )
+    }
+
+    #[test]
+    fn overflow_preserves_reference_order_until_the_next_keyframe() {
+        let (mut thread, receiver) = test_video_thread(1);
+        let frame = |display| VideoFrame { display, ..Default::default() };
+        assert!(!thread.enqueue(false, frame(1)));
+        assert!(thread.enqueue(false, frame(2)));
+        assert!(matches!(receiver.recv().unwrap(), MediaData::VideoQueue));
+        assert_eq!(thread.video_queue.read().unwrap().pop().unwrap().display, 1);
+        assert!(!thread.enqueue(false, frame(3)));
+        assert!(receiver.try_recv().is_err());
+        assert!(!thread.enqueue(true, frame(4)));
+        assert!(!thread.enqueue(false, frame(5)));
+        assert!(matches!(receiver.recv().unwrap(), MediaData::VideoFrame(f) if f.display == 4));
+        assert!(matches!(receiver.recv().unwrap(), MediaData::VideoQueue));
+        assert_eq!(thread.video_queue.read().unwrap().pop().unwrap().display, 5);
+    }
+
+    #[tokio::test]
+    async fn decode_estimate_is_backpressure_beside_the_manual_fps() {
+        let (mut remote, mut peer, mut far) = remote_and_peer().await;
+        let (thread, _video_receiver) = test_video_thread(client::VIDEO_QUEUE_SIZE);
+        remote.video_threads.insert(0, thread);
 
         remote
             .fps_control(true, HashMap::from([(0, 20)]), &mut peer)
