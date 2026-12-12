@@ -2991,17 +2991,22 @@ pub fn main_set_common(_key: String, _value: String) {
             // cannot start that itself: the UI is handed the verified file and
             // asks the installer for it.
             #[cfg(target_os = "android")]
-            let update_res: hbb_common::ResultType<()> = {
+            let update_res = crate::updater::verify_downloaded_apk(
+                &new_version_file,
+                artifact.size,
+                &artifact.sha256,
+            )
+            .and_then(|_| {
                 let data = HashMap::from([
                     ("name", "update-me".to_owned()),
                     ("path", new_version_file_str.to_owned()),
                 ]);
-                let _res = flutter::push_global_event(
-                    flutter::APP_TYPE_MAIN,
-                    serde_json::ser::to_string(&data).unwrap_or("".to_owned()),
-                );
+                let event = serde_json::to_string(&data)?;
+                if flutter::push_global_event(flutter::APP_TYPE_MAIN, event) != Some(true) {
+                    hbb_common::bail!("Unable to notify the Android package installer");
+                }
                 Ok(())
-            };
+            });
             if update_res.is_err() {
                 crate::updater::remove_update_file(&new_version_file);
             }

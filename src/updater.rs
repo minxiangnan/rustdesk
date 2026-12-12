@@ -11,6 +11,8 @@ pub use artifact::{
 use base::config::keys;
 use download::ensure_verified_update_artifact;
 pub(crate) use download::remove_update_file;
+#[cfg(target_os = "android")]
+pub(crate) use download::verify_downloaded_apk;
 use hbb_common::{bail, config, log, ResultType};
 use std::{
     path::Path,

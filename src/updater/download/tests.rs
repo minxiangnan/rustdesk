@@ -1,6 +1,21 @@
 use super::*;
 
 #[test]
+fn apk_handoff_rejects_same_size_content_change_and_truncation() {
+    let digest = "304ca1638c5effa6832e0e15b958a8f74847efe4df9c3f3187216e921c168fed";
+    let (mut file, path) = create_download_temp_file(&std::env::temp_dir().join("update.apk")).unwrap();
+    file.write_all(b"rustdesk").unwrap();
+    drop(file);
+    verify_downloaded_apk(&path, 8, digest).unwrap();
+    std::fs::write(&path, b"rustdesK").unwrap();
+    let error = verify_downloaded_apk(&path, 8, digest).unwrap_err();
+    assert!(error.to_string().contains("SHA256 mismatch"));
+    std::fs::write(&path, b"rust").unwrap();
+    assert!(verify_downloaded_apk(&path, 8, digest).is_err());
+    std::fs::remove_file(path).unwrap();
+}
+
+#[test]
 fn copy_and_verify_update_artifact_hashes_open_file_handle() {
     let test_dir = std::env::temp_dir().join(format!(
         "rustdesk-updater-open-handle-sha256-test-{}",
