@@ -1879,6 +1879,12 @@ jobs:
           sed -i "s/org.gradle.jvmargs=-Xmx1024M/org.gradle.jvmargs=-Xmx2g/g" ./flutter/android/gradle.properties
           # temporary use debug sign config
           sed -i "s/signingConfigs.release/signingConfigs.debug/g" ./flutter/android/app/build.gradle
+          # The old ARM64 split APK had versionCode 2071. Reserve a higher base
+          # for private releases so Android can order successive master builds.
+          apk_version_args=()
+          if [[ -n "${RUSTDESK_BUILD_NUMBER}" ]]; then
+            apk_version_args=(--build-number "$((10000 + RUSTDESK_BUILD_NUMBER))" --build-name "${VERSION}-${RUSTDESK_BUILD_NUMBER}")
+          fi
           # Maven Central answers 429 to the shared runner addresses now and then.
           # Flutter retries Gradle once after 100 ms, still inside the same limit
           # window, and the job failed with the Rust library already built. Only
@@ -1887,7 +1893,7 @@ jobs:
             local attempt status
             for attempt in 1 2 3 4; do
               set +e
-              flutter build apk "$@" 2>&1 | tee /tmp/flutter-build-apk.log
+              flutter build apk "${apk_version_args[@]}" "$@" 2>&1 | tee /tmp/flutter-build-apk.log
               status=${PIPESTATUS[0]}
               set -e
               if [ "$status" -eq 0 ]; then
@@ -1978,6 +1984,20 @@ jobs:
         with:
           name: rustdesk-${{ env.VERSION }}-${{ matrix.job.arch }}.apk
           path: ${{steps.sign-rustdesk.outputs.signedReleaseFile}}
+
+      - name: Verify signed master ARM64 APK version
+        if: inputs.master-packages && matrix.job.target == 'aarch64-linux-android' && env.ANDROID_SIGNING_KEY != null
+        shell: bash
+        env:
+          SIGNED_APK: ${{ steps.sign-rustdesk.outputs.signedReleaseFile }}
+        run: |
+          set -euo pipefail
+          tools_dir="${ANDROID_HOME}/build-tools/${ANDROID_SIGN_TOOL_VERSION}"
+          "$tools_dir/apksigner" verify "$SIGNED_APK"
+          badging=$("$tools_dir/aapt" dump badging "$SIGNED_APK")
+          # Flutter adds 2000 to the ARM64 split versionCode.
+          expected="package: name='com.carriez.flutter_hbb' versionCode='$((12000 + RUSTDESK_BUILD_NUMBER))' versionName='${VERSION}-${RUSTDESK_BUILD_NUMBER}'"
+          [[ "${badging%%$'\n'*}" == "$expected"* ]]
 
       # The release job publishes the signed file, so a master package has to
       # carry the signed one rather than the unsigned build it started from.
