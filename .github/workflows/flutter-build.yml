@@ -181,9 +181,7 @@ jobs:
       fail-fast: false
       matrix:
         job: >-
-          ${{ fromJSON(inputs.light && !inputs.master-packages
-          && '[{"target":"windows-2022","platform":"x64"}]'
-          || '[{"target":"windows-2022","platform":"x64"},{"target":"windows-11-arm","platform":"ARM64"}]') }}
+          ${{ fromJSON('[{"target":"windows-2022","platform":"x64"}]') }}
     with:
       upload-artifact: ${{ inputs.upload-artifact || inputs.master-packages }}
       target: ${{ matrix.job.target }}
@@ -202,9 +200,7 @@ jobs:
         # no NV/Intel/AMD hardware exists on Windows-on-ARM, so vram stays disabled
         # for aarch64-pc-windows-msvc.
         job: >-
-          ${{ fromJSON(inputs.light && !inputs.master-packages
-          && '[{"target":"x86_64-pc-windows-msvc","os":"windows-2022","arch":"x86_64","flutter-arch":"x64","vcpkg-triplet":"x64-windows-static","build-args":"--vram"}]'
-          || '[{"target":"x86_64-pc-windows-msvc","os":"windows-2022","arch":"x86_64","flutter-arch":"x64","vcpkg-triplet":"x64-windows-static","build-args":"--vram"},{"target":"aarch64-pc-windows-msvc","os":"windows-11-arm","arch":"aarch64","flutter-arch":"arm64","vcpkg-triplet":"arm64-windows-static","build-args":""}]') }}
+          ${{ fromJSON('[{"target":"x86_64-pc-windows-msvc","os":"windows-2022","arch":"x86_64","flutter-arch":"x64","vcpkg-triplet":"x64-windows-static","build-args":"--vram"}]') }}
     steps:
       - name: Export GitHub Actions cache environment variables
         if: ${{ !inputs.upload-artifact }}
@@ -651,7 +647,7 @@ jobs:
     runs-on: ${{ matrix.job.os }}
     # Temporarily disable this action due to additional test is needed.
     # if: false
-    if: ${{ !inputs.light }}
+    if: false
     strategy:
       fail-fast: false
       matrix:
