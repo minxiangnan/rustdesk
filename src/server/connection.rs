@@ -1121,7 +1121,7 @@ impl Connection {
                     let mut instant = instant;
                     let mut value = value;
                     while let Ok(next) = rx_video.try_recv() {
-                        if matches!(next.1.union, Some(message::Union::VideoFrame(_))) {
+                        if matches!(&next.1.union, Some(message::Union::VideoFrame(_))) {
                             instant = next.0;
                             value = next.1;
                         } else {
