@@ -724,6 +724,10 @@ impl Connection {
         let mut next_probe_at = Instant::now() + TEST_DELAY_TIMEOUT;
         let mut last_recv_time = Instant::now();
         let started = Instant::now();
+        // Video frames are disposable while they are waiting for a slow socket.
+        // Keep a non-video message in order, but collapse a contiguous run of
+        // queued frames to its newest frame before writing to the network.
+        let mut pending_video: Option<(Instant, Arc<Message>)> = None;
 
         // The connection type is not known until the login request arrives;
         // `on_message` picks the type-specific timeout then.
@@ -1107,7 +1111,24 @@ impl Connection {
                         break;
                     }
                 }
-                Some((instant, value)) = rx_video.recv() => {
+                Some((instant, value)) = async {
+                    if pending_video.is_some() {
+                        pending_video.take()
+                    } else {
+                        rx_video.recv().await
+                    }
+                } => {
+                    let mut instant = instant;
+                    let mut value = value;
+                    while let Ok(next) = rx_video.try_recv() {
+                        if matches!(next.1.union, Some(message::Union::VideoFrame(_))) {
+                            instant = next.0;
+                            value = next.1;
+                        } else {
+                            pending_video = Some(next);
+                            break;
+                        }
+                    }
                     if !conn.video_ack_required {
                         if let Some(message::Union::VideoFrame(vf)) = &value.union {
                             video_service::notify_video_frame_fetched(vf.display as usize, id, Some(instant.into()));
