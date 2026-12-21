@@ -94,6 +94,7 @@ pub struct Remote<T: InvokeUiSession> {
     #[cfg(any(target_os = "windows", feature = "unix-file-copy-paste"))]
     client_conn_id: i32, // used for file clipboard
     data_count: Arc<AtomicUsize>,
+    peak_rtt_ms: u32,
     video_format: CodecFormat,
     elevation_requested: bool,
     peer_info: ParsedPeerInfo,
@@ -149,6 +150,7 @@ impl<T: InvokeUiSession> Remote<T> {
             #[cfg(any(target_os = "windows", feature = "unix-file-copy-paste"))]
             client_conn_id: 0,
             data_count: Arc::new(AtomicUsize::new(0)),
+            peak_rtt_ms: 0,
             video_format: CodecFormat::Unknown,
             stop_voice_call_sender: None,
             voice_call_request_timestamp: None,
@@ -285,11 +287,10 @@ impl<T: InvokeUiSession> Remote<T> {
                 #[cfg(any(target_os = "windows", feature = "unix-file-copy-paste"))]
                 let mut rx_clip_client = rx_clip_client_holder.0.lock().await;
 
-                let mut status_timer =
-                    crate::rustdesk_interval(time::interval(Duration::new(1, 0)));
-                let mut fps_instant = Instant::now();
-
                 let _keep_it = client::hc_connection(feedback, rendezvous_server, token).await;
+                let mut fps_instant = Instant::now();
+                let mut status_timer = video_status_timer(fps_instant);
+                self.peak_rtt_ms = 0;
                 let mut last_recv_time = Instant::now();
                 let mut webrtc_suspect_since: Option<Instant> = None;
                 let mut last_rx_progress = peer.rx_progress();
@@ -393,24 +394,23 @@ impl<T: InvokeUiSession> Remote<T> {
                                 self.handler.msgbox("error", "Connection Error", "Timeout", "");
                                 break;
                             }
-                            let elapsed = fps_instant.elapsed().as_millis();
-                            if elapsed < 1000 {
-                                continue;
-                            }
-                            fps_instant = Instant::now();
+                            let now = Instant::now();
+                            let elapsed = now.duration_since(fps_instant).as_millis().max(1);
+                            fps_instant = now;
+                            let peak_rtt_ms = std::mem::take(&mut self.peak_rtt_ms);
                             let mut speed = self.data_count.swap(0, Ordering::Relaxed);
                             speed = speed * 1000 / elapsed as usize;
                             let speed = format!("{:.2}kB/s", speed as f32 / 1024 as f32);
 
                             let fps = self.video_threads.iter().map(|(k, v)| {
                                 // Correcting the inaccuracy of status_timer
-                                (k.clone(), (v.frame_count.swap(0, Ordering::Relaxed) as i32) * 1000 / elapsed as i32)
+                                (k.clone(), sample_fps(v.frame_count.swap(0, Ordering::Relaxed), elapsed))
                             }).collect::<HashMap<usize, i32>>();
                             let coalesced = self.video_threads.iter().map(|(&k, v)| {
                                 (k, v.coalesced.swap(0, Ordering::Relaxed))
                             }).collect::<HashMap<_, _>>();
                             log::debug!(
-                                "video status: decoded fps={:?}, decode capacity={:?}, queued={:?}, {speed}, direct={direct}, codec={:?}, coalesced={coalesced:?}",
+                                "video status: decoded fps={:?}, decode capacity={:?}, queued={:?}, {speed}, direct={direct}, codec={:?}, coalesced={coalesced:?}, peak_rtt_ms={peak_rtt_ms}",
                                 fps,
                                 self.video_threads.iter().map(|(k, v)| {
                                     (k.clone(), *v.decode_fps.read().unwrap())
@@ -435,6 +435,7 @@ impl<T: InvokeUiSession> Remote<T> {
                             };
                             self.handler.update_quality_status(QualityStatus {
                                 speed: Some(speed),
+                                peak_rtt_ms: (peak_rtt_ms > 0).then_some(peak_rtt_ms),
                                 fps,
                                 chroma,
                                 codec_format,
@@ -1650,9 +1651,6 @@ impl<T: InvokeUiSession> Remote<T> {
             if auto_fps < 1 {
                 auto_fps = 1;
             }
-            if crate::common::private_server_enabled() && auto_fps < 60 {
-                auto_fps = 60;
-            }
             if Some(auto_fps) != last_auto_fps {
                 // Sent as `auto_adjust_fps`, the decode backpressure the controlled side
                 // applies as a ceiling on whatever rate the viewer chose. Two things went
@@ -2501,6 +2499,11 @@ impl<T: InvokeUiSession> Remote<T> {
                     _ => {}
                 },
                 Some(message::Union::TestDelay(t)) => {
+                    // The live display is throttled to four updates a second. Keep
+                    // short spikes from the intervening probes for the speed test.
+                    if !t.from_client {
+                        self.peak_rtt_ms = self.peak_rtt_ms.max(t.last_delay);
+                    }
                     self.handler.handle_test_delay(t, peer).await;
                 }
                 Some(message::Union::AudioFrame(frame)) => {
@@ -3211,6 +3214,17 @@ struct FpsControl {
     inactive_counter: usize,
 }
 
+// Start after one period. ThrottledInterval already rejects catch-up ticks.
+// Filtering again at 1000 ms discarded normal 999 ms samples after a late tick.
+fn video_status_timer(start: Instant) -> crate::RustDeskInterval {
+    let period = Duration::from_secs(1);
+    crate::rustdesk_interval(time::interval_at(start + period, period))
+}
+
+fn sample_fps(frames: usize, elapsed_ms: u128) -> i32 {
+    ((frames as u128 * 1000 + elapsed_ms / 2) / elapsed_ms) as i32
+}
+
 struct VideoThread {
     video_queue: Arc<RwLock<ArrayQueue<VideoFrame>>>,
     video_sender: MediaSender,
@@ -3263,6 +3277,15 @@ impl Drop for VideoThread {
 mod tests {
     use super::*;
     use crate::flutter::FlutterHandler;
+
+    #[tokio::test]
+    async fn status_timer_skips_startup_and_counts_normal_jitter() {
+        let mut timer = video_status_timer(Instant::now());
+        assert!(timeout(25, timer.tick()).await.is_err());
+        assert_eq!(sample_fps(45, 1001), 45);
+        assert_eq!(sample_fps(44, 999), 44);
+        assert_eq!(sample_fps(90, 2000), 45);
+    }
 
     /// A round's `Remote` over a loopback pair, before any login: what it sends to `peer`
     /// arrives at `far`.

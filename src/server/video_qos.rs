@@ -104,6 +104,10 @@ pub const MAX_FPS: u32 = 120;
 pub const INIT_FPS: u32 = 15;
 const MIN_AUTO_FPS: u32 = 5;
 const PRIVATE_FPS: u32 = 60;
+// A private desktop session is tuned for interactive use. A transient decode
+// estimate must not reopen the encoder at 15 or 30 FPS and make the low-FPS
+// state persist after the receiver has recovered.
+const PRIVATE_MIN_FPS: u32 = 45;
 // Private session: the queue over the path's own round trip that counts against
 // the link, and the first reply this deep that is answered without a second one.
 const PRIVATE_BAD_DELAY_MS: u32 = 80;
@@ -197,28 +201,40 @@ lazy_static::lazy_static! {
     static ref REMEMBERED_LEVEL_READ: Mutex<bool> = Mutex::new(false);
 }
 
+// Parallel tests simulate independent links, including a first connection.
+#[cfg(test)]
+thread_local! {
+    static TEST_LINK: std::cell::Cell<Option<(f32, Instant)>> = const { std::cell::Cell::new(None) };
+}
+
 fn remembered_level(now: Instant) -> Option<f32> {
+    #[cfg(test)]
+    let kept = TEST_LINK.with(|link| link.get());
+    #[cfg(not(test))]
+    let kept = load_remembered_level(now);
+    kept.filter(|(_, at)| now.saturating_duration_since(*at) <= REMEMBERED_LEVEL_MAX_AGE)
+        .map(|(level, _)| level)
+}
+
+#[cfg(not(test))]
+fn load_remembered_level(now: Instant) -> Option<(f32, Instant)> {
     let mut kept = REMEMBERED_LEVEL.lock().unwrap();
     let mut read = REMEMBERED_LEVEL_READ.lock().unwrap();
     if !*read {
         *read = true;
-        // Tests set the level themselves and must not see the machine's link.
-        if !cfg!(test) {
-            *kept = Config::get_option(REMEMBERED_LEVEL_OPTION)
-                .split_once(' ')
-                .and_then(|(level, at)| Some((level.parse::<f32>().ok()?, at.parse::<i64>().ok()?)))
-                .filter(|(level, at)| {
-                    let age = hbb_common::get_time() - at;
-                    level.is_finite()
-                        && *level > 0.0
-                        && age >= 0
-                        && age <= REMEMBERED_LEVEL_MAX_AGE.as_millis() as i64
-                })
-                .map(|(level, _)| (level, now));
-        }
+        *kept = Config::get_option(REMEMBERED_LEVEL_OPTION)
+            .split_once(' ')
+            .and_then(|(level, at)| Some((level.parse::<f32>().ok()?, at.parse::<i64>().ok()?)))
+            .filter(|(level, at)| {
+                let age = hbb_common::get_time() - at;
+                level.is_finite()
+                    && *level > 0.0
+                    && age >= 0
+                    && age <= REMEMBERED_LEVEL_MAX_AGE.as_millis() as i64
+            })
+            .map(|(level, _)| (level, now));
     }
-    kept.filter(|(_, at)| now.saturating_duration_since(*at) <= REMEMBERED_LEVEL_MAX_AGE)
-        .map(|(level, _)| level)
+    *kept
 }
 
 fn remember_level(level: f32, now: Instant) {
@@ -275,8 +291,16 @@ fn fps_cap_for(
     auto_adjust_fps: Option<u32>,
 ) -> u32 {
     if private_session {
-        // A decoder capacity estimate is separate from the user's chosen cap.
-        return encoder_fps(true, custom_fps);
+        // A decoder capacity estimate is separate from the user's chosen cap,
+        // but it still has to bound the stream. Ignoring this value lets a
+        // private session keep encoding at 60 FPS after the viewer reports a
+        // lower decode rate, which fills the receive queue and makes input and
+        // scrolling arrive late.
+        let requested = encoder_fps(true, custom_fps);
+        return auto_adjust_fps
+            .filter(|value| *value > 0)
+            .map_or(requested, |value| requested.min(value))
+            .clamp(PRIVATE_MIN_FPS.min(requested), PRIVATE_FPS);
     }
     let mut fps = custom_fps.filter(|value| *value > 0).unwrap_or(FPS);
     if let Some(auto_adjust_fps) = auto_adjust_fps {
@@ -1860,12 +1884,13 @@ mod tests {
     }
 
     #[test]
-    fn private_session_keeps_sixty_when_the_viewer_only_reports_the_old_default() {
+    fn private_session_uses_the_viewer_cap_and_decode_limit() {
         assert_eq!(fps_cap_for(true, None, None), 60);
-        assert_eq!(fps_cap_for(true, None, Some(30)), 60);
-        assert_eq!(fps_cap_for(true, None, Some(15)), 60);
+        assert_eq!(fps_cap_for(true, None, Some(30)), 45);
+        assert_eq!(fps_cap_for(true, None, Some(15)), 45);
         assert_eq!(fps_cap_for(true, Some(30), Some(30)), 30);
-        assert_eq!(fps_cap_for(true, Some(120), Some(15)), 60);
+        assert_eq!(fps_cap_for(true, Some(120), Some(15)), 45);
+        assert_eq!(fps_cap_for(true, Some(45), Some(60)), 45);
         assert_eq!(fps_cap_for(false, None, Some(30)), 30);
         assert_eq!(stream_fps_before_reply(true, 60), 60);
         assert_eq!(stream_fps_before_reply(false, 60), INIT_FPS);
@@ -2131,8 +2156,7 @@ mod tests {
 
     #[cfg(test)]
     fn set_remembered_level(level: Option<(f32, Instant)>) {
-        *REMEMBERED_LEVEL.lock().unwrap() = level;
-        *REMEMBERED_LEVEL_READ.lock().unwrap() = true;
+        TEST_LINK.with(|link| link.set(level));
     }
 
     #[test]

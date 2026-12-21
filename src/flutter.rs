@@ -732,6 +732,7 @@ impl InvokeUiSession for FlutterHandler {
                     &serde_json::ser::to_string(&status.fps).unwrap_or(NULL.to_owned()),
                 ),
                 ("delay", &status.delay.map_or(NULL, |it| it.to_string())),
+                ("peak_rtt_ms", &status.peak_rtt_ms.map_or(NULL, |it| it.to_string())),
                 (
                     "target_bitrate",
                     &status.target_bitrate.map_or(NULL, |it| it.to_string()),

@@ -3967,6 +3967,7 @@ class QualityMonitorModel with ChangeNotifier {
     try {
       if (evt.containsKey('speed') && (evt['speed'] as String).isNotEmpty) {
         _data.speed = evt['speed'];
+        speedTest?.recordDelay(evt['peak_rtt_ms'] ?? '');
       }
       if (evt.containsKey('fps') && (evt['fps'] as String).isNotEmpty) {
         final fps = jsonDecode(evt['fps']) as Map<String, dynamic>;
