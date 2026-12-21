@@ -1802,6 +1802,15 @@ impl VideoQoS {
             fps = fps.min(INIT_FPS);
         }
 
+        // A private session is the production interactive path. A transient
+        // decoder estimate must not leave the stream at the public 15 FPS
+        // startup floor after the session has opened. Keep the requested
+        // private rate at or above the interactive floor unless the user set a
+        // lower manual cap.
+        if self.private_session && self.users.iter().all(|(_, user)| user.custom_fps.is_none()) {
+            fps = fps.max(PRIVATE_MIN_FPS.min(highest_fps));
+        }
+
         // Ensure fps stays within valid range
         self.fps = fps.clamp(MIN_FPS, highest_fps);
     }
