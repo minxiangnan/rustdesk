@@ -1807,7 +1807,7 @@ impl VideoQoS {
         // startup floor after the session has opened. Keep the requested
         // private rate at or above the interactive floor unless the user set a
         // lower manual cap.
-        if self.private_session && self.users.iter().all(|(_, user)| user.custom_fps.is_none()) {
+        if self.private_session {
             fps = fps.max(PRIVATE_MIN_FPS.min(highest_fps));
         }
 
