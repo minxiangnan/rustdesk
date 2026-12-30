@@ -489,8 +489,9 @@ jobs:
           if ($LASTEXITCODE -ne 0) {
             throw "rustdesk --version exited with $LASTEXITCODE"
           }
-          if ($reportedVersion -cne $env:VERSION) {
-            throw "RustDesk reports version '$reportedVersion', expected '$env:VERSION'"
+          $expectedVersion = if ($env:RUSTDESK_BUILD_NUMBER) { "$($env:VERSION)-$($env:RUSTDESK_BUILD_NUMBER)" } else { $env:VERSION }
+          if ($reportedVersion -cne $expectedVersion) {
+            throw "RustDesk reports version '$reportedVersion', expected '$expectedVersion'"
           }
 
       - name: Verify template payload signatures
@@ -809,8 +810,9 @@ jobs:
           if ($LASTEXITCODE -ne 0) {
             throw "rustdesk --version exited with $LASTEXITCODE"
           }
-          if ($reportedVersion -cne $env:VERSION) {
-            throw "RustDesk reports version '$reportedVersion', expected '$env:VERSION'"
+          $expectedVersion = if ($env:RUSTDESK_BUILD_NUMBER) { "$($env:VERSION)-$($env:RUSTDESK_BUILD_NUMBER)" } else { $env:VERSION }
+          if ($reportedVersion -cne $expectedVersion) {
+            throw "RustDesk reports version '$reportedVersion', expected '$expectedVersion'"
           }
 
       - name: Verify template payload signatures
