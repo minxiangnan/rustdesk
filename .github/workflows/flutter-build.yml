@@ -129,6 +129,7 @@ jobs:
         env:
           RUSTDESK_UPDATE_ED25519_SEED: ${{ secrets.RUSTDESK_UPDATE_ED25519_SEED }}
           RUSTDESK_UPDATE_ED25519_PUBLIC_KEY: ${{ secrets.RUSTDESK_UPDATE_ED25519_PUBLIC_KEY }}
+          RUSTDESK_UPDATE_ED25519_KEY_ID: 2026-ed25519-private
         run: |
           python - <<'PY'
           import base64, os
